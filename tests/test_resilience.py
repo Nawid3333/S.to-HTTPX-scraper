@@ -2251,6 +2251,123 @@ class TestAnAccountPageThatFailsIsNotAnEmptyOne(QuietCase):
         self.assertEqual([s["link"] for s in self._fetch(flaky)], ["/serie/sub-a", "/serie/sub-b"])
 
 
+class TestAccountPagersAreFollowedOrRefused(QuietCase):
+    """aniworld swapped ul.pagination for nav.pager in December 2026.
+
+    Its scraper then read page 1 alone -- 25 of ~690 subscriptions -- and
+    offered to clear the flag on the rest. s.to shares the template, so both
+    pagers are followed here, and one this code does not know stops the run.
+    """
+
+    BASE = "/account/subscribed"
+
+    def setUp(self):
+        super().setUp()
+        _no_backoff(self)
+
+    @classmethod
+    def _page(cls, slug, next_page=None, prev_page=None, pager="pager"):
+        links = ""
+        if prev_page:
+            links += f'<li><a class="pager-btn" rel="prev" href="{cls.BASE}?page={prev_page}">‹</a></li>'
+        if next_page and pager == "pager":
+            links += f'<li><a class="pager-btn" rel="next" href="{cls.BASE}?page={next_page}">›</a></li>'
+        nav = f'<nav class="pager"><ul class="pager-list">{links}</ul></nav>'
+        if next_page and pager == "unknown":
+            nav = f'<div class="pages-v3"><a href="{cls.BASE}?page={next_page}">{next_page}</a></div>'
+        return f"<html><body>{site.LOGGED_IN}<a href='/serie/{slug}'>{slug}</a>{nav}</body></html>"
+
+    def _fetch(self, pages):
+        requested = []
+
+        def handler(request):
+            requested.append(request.url.params.get("page", "1"))
+            body = pages.get(requested[-1])
+            return httpx.Response(200, text=body) if body else httpx.Response(404, text="")
+
+        async def go():
+            async with _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler)) as client:
+                return await SCRAPER_CLS()._get_account_series(client, source="subscribed")
+
+        return asyncio.run(go()), requested
+
+    def test_the_new_pager_is_followed_to_the_end(self):
+        series, requested = self._fetch(
+            {
+                "1": self._page("a", next_page=2),
+                "2": self._page("b", next_page=3, prev_page=1),
+                "3": self._page("c", prev_page=2),
+            }
+        )
+        self.assertEqual([s["link"] for s in series], ["/serie/a", "/serie/b", "/serie/c"])
+        self.assertEqual(requested, ["1", "2", "3"])
+
+    def test_a_pager_this_code_does_not_know_is_not_a_last_page(self):
+        with self.assertRaises(RuntimeError) as caught:
+            self._fetch({"1": self._page("a", next_page=2, pager="unknown")})
+        self.assertIn("pager", str(caught.exception))
+
+    def test_another_lists_page_links_do_not_count(self):
+        page = self._page("a").replace("</body>", "<a href='/account/watchlist?page=7'>7</a></body>")
+        series, _ = self._fetch({"1": page})
+        self.assertEqual([s["link"] for s in series], ["/serie/a"])
+
+    def test_a_page_that_does_not_move_on_is_not_a_complete_list(self):
+        # A site ignoring ?page= hands back page 1, "next" link and all; read
+        # on, that looped for ever.
+        page = self._page("a", next_page=2)
+        with self.assertRaises(RuntimeError) as caught:
+            self._fetch({"1": page, "2": page})
+        self.assertIn("repeats", str(caught.exception))
+
+    def _pages(self, last, shown):
+        """Pages 1..last, page 1's pager showing `shown` as the last page."""
+        pages = {
+            str(n): self._page(f"s{n}", next_page=n + 1 if n < last else None, prev_page=n - 1)
+            for n in range(1, last + 1)
+        }
+        pages["1"] = pages["1"].replace("</body>", f"<a href='{self.BASE}?page={shown}'>{shown}</a></body>")
+        return pages
+
+    def test_there_is_no_page_limit_only_a_warning_past_the_last_page(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            series, requested = self._fetch(self._pages(last=15, shown=2))
+        self.assertEqual(len(series), 15)
+        self.assertEqual(requested[-1], "15")
+        warnings = [line for line in out.getvalue().splitlines() if "pager showed 2 pages" in line]
+        # Page 3, then every 10 pages: 13.
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("page 3,", warnings[0])
+        self.assertIn("page 13,", warnings[1])
+
+    def test_a_list_within_its_last_page_says_nothing(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            series, _ = self._fetch(self._pages(last=4, shown=4))
+        self.assertEqual(len(series), 4)
+        self.assertNotIn("pager showed", out.getvalue())
+
+    def test_ctrl_c_stays_a_pause_and_does_not_cut_the_list_short(self):
+        # A pause request is not looked at while the list is read, not even
+        # past the last page: it takes effect afterwards, as it always has.
+        with mock.patch.object(SCRAPER_CLS, "_check_pause", return_value=True):
+            series, _ = self._fetch(self._pages(last=6, shown=2))
+        self.assertEqual(len(series), 6)
+
+    def test_a_series_on_every_page_does_not_end_the_list(self):
+        # Links outside the list (a header, a sidebar) repeat on each page;
+        # only a page with nothing new is a repeat.
+        sidebar = "<a href='/serie/sidebar'>Sidebar</a>"
+        pages = {
+            "1": self._page("a", next_page=2).replace("<body>", f"<body>{sidebar}"),
+            "2": self._page("b", prev_page=1).replace("<body>", f"<body>{sidebar}"),
+        }
+        series, requested = self._fetch(pages)
+        self.assertEqual([s["link"] for s in series], ["/serie/sidebar", "/serie/a", "/serie/b"])
+        self.assertEqual(requested, ["1", "2"])
+
+
 class TestTheStartupCheckKeepsThePasswordOffPlainHttp(QuietCase):
     """The startup check used to log in to every host that answered.
 

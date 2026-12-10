@@ -18,7 +18,7 @@ import threading
 import time
 from collections import deque
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import lxml.etree
@@ -481,8 +481,33 @@ LOGIN_PATH = "/login"
 SERIES_LIST_PATH = "/serien"
 ACCOUNT_SUBSCRIBED_PATH = "/account/subscribed"
 ACCOUNT_WATCHLIST_PATH = "/account/watchlist"
+# The paged account lists have no page limit. Reading past the last page the
+# pager showed on page 1 is reported, and again every this many pages, so a
+# site handing out pages without end is noticed and can be stopped.
+_PAST_LAST_PAGE_REPORT_EVERY = 10
 REQUEST_TIMEOUT = HTTP_REQUEST_TIMEOUT
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+
+def _warn_past_last_page(label: str, page_num: int, shown_pages: int) -> None:
+    """Say so when an account list is read past the last page its pager showed.
+
+    There is no page limit: page 1's pager shows how many pages the list has
+    (shown_pages), and reading on is never cut off. A page beyond that is
+    reported -- again every _PAST_LAST_PAGE_REPORT_EVERY pages -- as the site
+    may be handing out pages without end. Ctrl+C keeps its usual meaning, a
+    pause request that takes effect once the list is read.
+    """
+    if not shown_pages or page_num <= shown_pages:
+        return
+    if (page_num - shown_pages - 1) % _PAST_LAST_PAGE_REPORT_EVERY == 0:
+        print(
+            term.warn(
+                f"  ⚠ {label}: now on page {page_num}, but the site's pager showed {shown_pages} pages."
+                " The site may be handing out pages without end. If this keeps going, close the"
+                " program: nothing is changed before the list has been read."
+            )
+        )
 
 
 # A login page has a password field; a stale mirror serving a placeholder does
@@ -719,6 +744,26 @@ def _account_name_from_doc(doc) -> str | None:
     return _account_name_from_hrefs(a.get("href") for a in doc.xpath(_XP_ANY_LINK))
 
 
+def _highest_linked_page(doc, page_url: str) -> int:
+    """The highest ?page=N this page links to within its own list; 0 if none.
+
+    Read from the plain links rather than the pager's markup, so it still
+    sees a later page when the pager is one _XP_PAGINATION_NEXT no longer
+    recognises. That is how a pager redesign tells itself apart from a real
+    last page.
+    """
+    list_path = urlparse(page_url).path
+    highest = 0
+    for href in doc.xpath(_XP_PAGE_LINK_HREFS):
+        target = urlparse(urljoin(page_url, str(href)))
+        if target.path != list_path:
+            continue
+        for value in parse_qs(target.query).get("page", []):
+            if value.isdigit():
+                highest = max(highest, int(value))
+    return highest
+
+
 _XP_FLAGGY_CELL = ".//svg[contains(@class, 'flag')] | .//use[contains(@href, 'flag')]"
 
 
@@ -748,7 +793,13 @@ _XP_ACTION_BTN_ANY = f".//*[{_hc('js-action-btn')}]"
 # string. Substring-testing that string would match btn-glass-primary-foo, so
 # it is split on whitespace exactly the way the CSS class model defines.
 _XP_SERIES_ITEM_ANCESTOR = f"ancestor::li[{_hc('series-item')}][1]"
-_XP_PAGINATION_NEXT = f".//ul[{_hc('pagination')}]//a[@rel='next']"
+# The pager's "next" link, in either of the template's two pagers: the
+# ul.pagination s.to still has (30 a page), or the nav.pager with a.pager-btn
+# that replaced it on aniworld in December 2026 (25 a page). Missing the new
+# one read page 1 alone there -- 25 of ~690 subscriptions -- and main.py then
+# offered to clear the flag on all the rest.
+_XP_PAGINATION_NEXT = f".//nav[{_hc('pager')}]//a[@rel='next'] | .//ul[{_hc('pagination')}]//a[@rel='next']"
+_XP_PAGE_LINK_HREFS = ".//a[contains(@href, 'page=')]/@href"
 
 
 def _first(doc, xpath):
@@ -2331,7 +2382,9 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
         indexed series missing from it, so a page that failed must never pass
         for one that came back short. A timeout used to be logged and the
         page skipped -- on page 3 of a paginated list, every series from page
-        3 on was then offered as "no longer subscribed".
+        3 on was then offered as "no longer subscribed". For the same reason
+        a page that links to a later one without a "next" link this code
+        recognises raises rather than ending the list there.
         """
         pages = []
         if source in ("subscribed", "both"):
@@ -2349,6 +2402,8 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
 
         for base_url, label in pages:
             count_before = len(series_list)
+            list_slugs: set[str | None] = set()
+            shown_pages = 0
             page_num = 1
             while True:
                 url = base_url if page_num == 1 else f"{base_url}?page={page_num}"
@@ -2364,19 +2419,33 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
                 doc = make_doc(resp.text)
                 if doc is None or not _is_logged_in(doc):
                     raise RuntimeError(f"Not logged in — cannot fetch {label} page")
+                if page_num == 1:
+                    shown_pages = _highest_linked_page(doc, url)
+                _warn_past_last_page(label, page_num, shown_pages)
 
+                page_entries: list[tuple[str, str]] = []
+                on_page: set[str | None] = set()
                 for link in doc.xpath(_XP_ANY_LINK):
                     href = _attr_str(link.get("href"))
                     if not href:
                         continue
                     m = _SERIE_SLUG_RE.match(href)
-                    if not m:
+                    if not m or slug_key(m.group(1)) in on_page:
                         continue
-                    slug = m.group(1)
+                    on_page.add(slug_key(m.group(1)))
+                    page_entries.append((m.group(1), _stripped_text(link) or m.group(1)))
+
+                new_on_page = [(slug, title) for slug, title in page_entries if slug_key(slug) not in list_slugs]
+                if page_num > 1 and page_entries and not new_on_page:
+                    # The site handed back a page this list has already read:
+                    # the paging did not move. Reading on would loop, and
+                    # stopping quietly would pass a short list for a full one.
+                    raise RuntimeError(f"{label} page {page_num} repeats an earlier page, so the list is incomplete")
+                for slug, title in new_on_page:
+                    list_slugs.add(slug_key(slug))
                     if slug_key(slug) in seen_slugs:
                         continue
                     seen_slugs.add(slug_key(slug))
-                    title = _stripped_text(link) or slug
                     item = {
                         "title": title,
                         "link": f"/serie/{slug}",
@@ -2388,11 +2457,18 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
 
                 # Check for pagination
                 has_next = _first(doc, _XP_PAGINATION_NEXT) is not None
+                if not has_next and _highest_linked_page(doc, url) > page_num:
+                    # The page links further on, but through no "next" link
+                    # this code knows: the pager changed. Stopping here would
+                    # pass this page off as the end of the list.
+                    raise RuntimeError(
+                        f"{label} page {page_num} links to later pages, but not through a 'next' link"
+                        " this program recognises (the site's pager changed), so the list is incomplete"
+                    )
 
-                if has_next:
-                    page_num += 1
-                else:
+                if not has_next:
                     break
+                page_num += 1
 
             count_after = len(series_list)
             print(f"  ✓ {label}: {count_after - count_before} series found")
