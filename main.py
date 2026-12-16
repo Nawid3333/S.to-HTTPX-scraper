@@ -1385,7 +1385,7 @@ def _run_scrape_and_save(
             # A partial save: new series and renames still go through the
             # site-changes screen, but without the site's list nothing is
             # judged gone from a run that was cut short.
-            if confirm_and_save_changes(scraper.series_data, description, index_manager):
+            if confirm_and_save_changes(scraper.series_data, description, index_manager, scraper=scraper):
                 print(f"\n✓ Partial data saved ({len(scraper.series_data)} series)")
                 logger.info("%s interrupted — partial data saved", description)
         if scraper is not None and scraper.failed_links:
