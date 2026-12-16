@@ -6,7 +6,6 @@ S.TO Series Scraper — powered by httpx (no browser needed).
 
 import asyncio
 import contextlib
-import difflib
 import json
 import logging
 import os
@@ -356,117 +355,6 @@ def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> l
             position[link] = len(merged)
             merged.append(entry)
     return merged
-
-
-# ── Rename matching helpers ─────────────────────────────────────────────────
-
-_STOPWORDS = frozenset(
-    {
-        "the",
-        "a",
-        "an",
-        "and",
-        "or",
-        "of",
-        "to",
-        "in",
-        "on",
-        "at",
-        "from",
-        "with",
-        "by",
-        "no",
-        "san",
-        "chan",
-        "kun",
-        "sama",
-    }
-)
-
-
-def _normalize_title_key(title: str) -> str:
-    """Return a normalized title string for matching purposes."""
-    if not title:
-        return ""
-    lowered = title.lower()
-    lowered = re.sub(r"\(\d{4}\)", " ", lowered)
-    lowered = re.sub(r"[^a-z0-9\s]", " ", lowered)
-    tokens = [t for t in lowered.split() if t and t not in _STOPWORDS]
-    return " ".join(sorted(set(tokens)))
-
-
-def _slug_tokens(url_or_slug: str) -> str:
-    """Return sorted significant tokens from a series slug or URL."""
-    if not url_or_slug:
-        return ""
-    slug = url_or_slug.lower()
-    slug = re.sub(r"https?://[^/]+", "", slug)
-    slug = re.sub(r"/(?:anime/stream|serie)/", "", slug)
-    slug = re.sub(r"[^a-z0-9\-]", " ", slug)
-    tokens = sorted({t for t in slug.split("-") if len(t) > 2})
-    return " ".join(tokens)
-
-
-def _match_keys(title: str, url_or_slug: str = "") -> set[str]:
-    """Return normalized match keys for a title + optional slug."""
-    keys: set[str] = set()
-    full = _normalize_title_key(title)
-    if full:
-        keys.add(full)
-    slug_tokens = _slug_tokens(url_or_slug)
-    if slug_tokens:
-        keys.add(slug_tokens)
-    return keys - {""}
-
-
-def _score_rename_match(v_title: str, v_url: str, n_title: str, n_url: str) -> float:
-    """Score how likely a new series is a rename of a vanished one."""
-    v_keys = _match_keys(v_title, v_url)
-    n_keys = _match_keys(n_title, n_url)
-    if not v_keys or not n_keys:
-        return 0.0
-    best = 0.0
-    for v_key in v_keys:
-        for n_key in n_keys:
-            if v_key == n_key:
-                return 1.0
-            v_tokens = set(v_key.split())
-            n_tokens = set(n_key.split())
-            if v_tokens and n_tokens:
-                overlap = len(v_tokens & n_tokens) / max(len(v_tokens), len(n_tokens))
-                best = max(best, overlap)
-            best = max(best, difflib.SequenceMatcher(None, v_key, n_key).ratio())
-    return best
-
-
-def _find_vanished_renames(vanished_entries, new_entries, threshold: float = 0.75) -> set[str]:
-    """Return set of new entry titles that look like renames of vanished ones.
-
-    Advisory only -- the caller reports these, it never drops a series from
-    a scrape on the strength of a guess. The threshold sits high because the
-    scoring is fuzzy: at 0.35 "One Piece"/"One Punch Man" scored 0.55,
-    "Death Note"/"Deadman Wonderland" 0.43 and "Bleach"/"Beelzebub" 0.40,
-    so unrelated shows were being announced as renames of each other.
-    """
-    renames: set[str] = set()
-    used_new: set[int] = set()
-    new_list = list(new_entries)
-    for v_title, v_url in vanished_entries:
-        best_idx = -1
-        best_score = 0.0
-        for idx, n in enumerate(new_list):
-            if idx in used_new:
-                continue
-            n_title = n.get("title", "")
-            n_url = n.get("url", n.get("link", ""))
-            score = _score_rename_match(v_title, v_url, n_title, n_url)
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-        if best_idx >= 0 and best_score >= threshold:
-            used_new.add(best_idx)
-            renames.add(new_list[best_idx].get("title", ""))
-    return renames - {""}
 
 
 # ── Constants ───────────────────────────────────────────────────────────────
@@ -1716,87 +1604,6 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
             print(f"ℹ {len(in_catalog)} ignored series still listed in catalog (skipped)")
         print()
 
-    def _check_index_vs_catalog(
-        self,
-        all_series: list[dict],
-        *,
-        quiet: bool = False,
-    ):
-        """Detect indexed series that have disappeared from the catalog.
-
-        Notification-only by default. Set quiet=True when the caller
-        will present a vanished/new comparison table later.
-        """
-        catalog_slugs = slug_keys(self.get_series_slug_from_url(s.get("link", "")) for s in all_series)
-
-        # Build slug→title map from the index
-        index_map: dict[str, str] = {}
-        try:
-            if os.path.exists(SERIES_INDEX_FILE):
-                items = self._index_items()
-                for item in items:
-                    url = item.get("url", "") or item.get("link", "")
-                    slug = slug_key(self.get_series_slug_from_url(url))
-                    if slug and slug != "unknown":
-                        index_map[slug] = item.get("title", slug)
-        except Exception:
-            return
-
-        if not index_map:
-            return
-
-        vanished = [(slug, title) for slug, title in index_map.items() if slug not in catalog_slugs]
-
-        if vanished and not quiet:
-            print(f"\n⚠ {len(vanished)} indexed series no longer in catalog — may have been removed from the site:")
-            for slug, title in vanished[:20]:
-                print(f"  ✕ {title}  ({slug})")
-            if len(vanished) > 20:
-                print(f"  ... and {len(vanished) - 20} more")
-            print("  → Review series_index.json and decide whether to keep or remove these entries.")
-            print()
-
-        return vanished
-
-    def _vanished_index_entries(self, all_series: list[dict]) -> list[tuple[str, str]]:
-        """Return (title, url) for indexed series missing from the catalog."""
-        catalog_slugs = slug_keys(self.get_series_slug_from_url(s.get("link", "")) for s in all_series)
-        entries: list[tuple[str, str]] = []
-        try:
-            if not os.path.exists(SERIES_INDEX_FILE):
-                return entries
-            items = self._index_items()
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                # Match the catalogue side, which reads "link": comparing a
-                # url-derived slug against link-derived ones would disagree the
-                # moment the two fields differ, and show_vanished_series also
-                # prefers "link". Both are kept as fallbacks so an entry
-                # carrying only one of them still resolves.
-                slug_source = item.get("link", "") or item.get("url", "")
-                slug = slug_key(self.get_series_slug_from_url(slug_source))
-                if slug and slug != "unknown" and slug not in catalog_slugs:
-                    entries.append((item.get("title", slug), item.get("url", "") or slug_source))
-        except Exception:
-            pass
-        return entries
-
-    def _filter_new_entries(self, new_entries, all_series):
-        """Return (all_entries, rename_titles) -- renames are flagged, never skipped.
-
-        A likely rename is worth telling the user about, but acting on it means
-        a genuinely new series is never scraped and so never enters the index.
-        The rename score is a fuzzy guess; the index is a mirror of the site.
-        Report the suspicion, scrape everything, and let the user decide.
-        """
-        vanished_entries = self._vanished_index_entries(all_series)
-        rename_titles = _find_vanished_renames(
-            [(t, u) for t, u in vanished_entries],
-            new_entries,
-        )
-        return list(new_entries), rename_titles
-
     # ── Ignored seasons management ──────────────────────────────────────────
 
     def load_ignored_seasons(self) -> list[dict]:
@@ -2046,7 +1853,6 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
         finally:
             self.site_url = previous_site_url
 
-    # Kept for backwards compatibility; prefer get_catalogue_info_for_site.
     async def verify_series_url(
         self,
         client: _AsyncGetClient,
@@ -2054,12 +1860,14 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
     ) -> dict:
         """Fetch a series URL and return current title/availability info.
 
-        Used to verify vanished/rename candidates without doing a full scrape.
-        Returns a dict with keys: url, reachable, gone, title, season_count,
-        error. `reachable` means the page was served; `gone` means the site
-        answered that the series does not exist (HTTP 404/410 or its own
-        not-found page). Neither means the check could not tell -- a timeout,
-        a 5xx, a 429 -- and the caller must not read that as either answer.
+        Used to read the page of a series missing from the site's list, without
+        a full scrape. Returns a dict with keys: url, final_url, reachable,
+        gone, title, season_count, error. `reachable` means the page was
+        served, and final_url is where it was served after redirects; `gone`
+        means the site answered that the series does not exist (HTTP 404/410 or
+        its own not-found page). Neither means the check could not tell -- a
+        timeout, a 5xx, a 429 -- and the caller must not read that as either
+        answer.
 
         The page goes through _get, so it is retried and paced like every
         other request. It used to be one bare GET, and one 502 was then
@@ -2068,6 +1876,7 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
         """
         result = {
             "url": url,
+            "final_url": url,
             "reachable": False,
             "gone": False,
             "title": None,
@@ -2075,7 +1884,11 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
             "error": None,
         }
         try:
-            resp = await self._get(client, url)
+            # Read on the active host, the one this run signed in on and whose
+            # list it read: the stored URL may name a mirror that is down, and
+            # the page would then stay "could not tell" on every scrape.
+            resp = await self._get(client, self.normalize_to_series_url(url))
+            result["final_url"] = str(resp.url)
             if resp.status_code in (404, 410):
                 result["gone"] = True
                 result["error"] = f"http_{resp.status_code}"
@@ -2102,115 +1915,34 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
             result["error"] = f"exception_{exc}"
         return result
 
-    async def fetch_series(self, url: str) -> dict:
-        """Scrape one series by URL, outside any run, and return its entry.
+    async def check_series_pages(self, urls: list[str]) -> dict[str, dict]:
+        """Read each series page once, signed in; return verify_series_url's answer per URL.
 
-        The vanished-series prompt uses this to read a replacement the user
-        named, and to read it again after they fixed it on the site. It signs
-        in on a client of its own, so it needs no run in progress, and returns
-        the same entry shape a run would -- including the "_error" result, so
-        callers must check that flag before trusting it.
+        The save uses this for series missing from the site's list: one page
+        each tells whether the series is still there, moved, or gone. A URL
+        whose check raised is left out, which the caller reads as "could not
+        tell". A failed sign-in raises, and so does a client that cannot be
+        built; the caller treats both the same way.
         """
-        infos = self._series_list_from_urls([url])
-        client = await self._create_logged_in_client()
-        try:
-            return await self._scrape_one_series(client, infos[0])
-        finally:
-            await client.aclose()
-
-    async def verify_vanished_and_candidates(
-        self,
-        vanished_entries: list[tuple[str, ...]],
-        candidate_entries: list[dict],
-    ) -> tuple[list[tuple[str, str, bool | None]], list[dict]]:
-        """Re-fetch vanished URLs and rename candidates to verify accuracy.
-
-        Args:
-            vanished_entries: list of (title, url) or (title, reason, url)
-                tuples for vanished series. Both shapes arrive here: the index
-                builds 3-tuples with a vanish reason, the per-row prompt builds
-                bare 2-tuples.
-            candidate_entries: list of new-entry dicts that might be renames.
-
-        Returns:
-            Tuple of (verified_vanished, verified_candidates). Each verified
-            vanished entry is (title, url, reachable), where reachable is True
-            when the page was served, False only when the site said the series
-            does not exist, and None when the check could not tell -- a
-            timeout, a 5xx, no URL to check. Callers must tell False from None:
-            every entry is returned either way, carrying its original title, so
-            the list being non-empty proves nothing.
-        """
-        normalised_vanished: list[tuple[str, str]] = []
-        for item in vanished_entries:
-            if len(item) == 3:
-                v_title, _reason, v_url = item
-            else:
-                v_title, v_url = item
-            normalised_vanished.append((v_title, v_url))
-
         client = httpx.AsyncClient(
             http2=USE_HTTP2,
             headers={"User-Agent": UA},
             timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=10.0),
             follow_redirects=True,
             limits=httpx.Limits(
-                # One worker now has up to SEASON_CONCURRENCY season fetches
-                # in flight at once, so a 2-connection pool would serialise
-                # the fan-out straight back into the queue it was meant to
-                # remove. Keepalive matches it so those connections survive
-                # between series instead of re-handshaking each time.
                 max_connections=self.pool_workers * SEASON_CONCURRENCY + 4,
                 max_keepalive_connections=self.pool_workers * SEASON_CONCURRENCY + 4,
             ),
         )
         try:
             await self._login_client(client, self.site_url)
-            all_urls = [url for _, url in normalised_vanished if url]
-            all_urls.extend(e.get("url", e.get("link", "")) for e in candidate_entries if e.get("url") or e.get("link"))
-            unique_urls = sorted(set(all_urls))
-            if not unique_urls:
-                # Nothing was fetched, so nothing is known either way.
-                return [(t, u, None) for t, u in normalised_vanished], candidate_entries
-
-            print(f"\n→ Verifying {len(unique_urls)} vanished/rename URL(s) with fresh scrape...")
             results = await asyncio.gather(
-                *[self.verify_series_url(client, url) for url in unique_urls],
+                *[self.verify_series_url(client, url) for url in dict.fromkeys(urls)],
                 return_exceptions=True,
             )
-            info_by_url: dict[str, dict] = {}
-            for res in results:
-                if isinstance(res, Exception):
-                    continue
-                if isinstance(res, dict):
-                    info_by_url[res["url"]] = res
-
-            verified_vanished: list[tuple[str, str, bool | None]] = []
-            for title, url in normalised_vanished:
-                info = info_by_url.get(url, {})
-                if info.get("reachable"):
-                    verified_vanished.append((info.get("title") or title, url, True))
-                elif info.get("gone"):
-                    verified_vanished.append((title, url, False))
-                else:
-                    verified_vanished.append((title, url, None))
-
-            verified_candidates = []
-            for entry in candidate_entries:
-                url = entry.get("url", entry.get("link", ""))
-                info = info_by_url.get(url, {})
-                new_entry = dict(entry)
-                if info.get("reachable") and info.get("title"):
-                    new_entry["title"] = info["title"]
-                    new_entry["verified_season_count"] = info.get("season_count", 0)
-                new_entry["_verified_reachable"] = info.get("reachable", False)
-                new_entry["_verified_error"] = info.get("error")
-                verified_candidates.append(new_entry)
-
-            return verified_vanished, verified_candidates
+            return {res["url"]: res for res in results if isinstance(res, dict)}
         finally:
-            if client and not client.is_closed:
-                await client.aclose()
+            await client.aclose()
 
     async def _create_logged_in_client(self, verify: bool = True) -> httpx.AsyncClient:
         """Create a logged-in HTTP client for the currently selected site.
@@ -2235,8 +1967,9 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
         A truncated or degraded catalogue response still parses cleanly, so a
         short list is indistinguishable from a site that really did lose
         series -- except by size. Every indexed entry missing from it is later
-        reported as vanished and offered for deletion, so a bad fetch can put
-        thousands of good entries in front of a delete-all prompt.
+        read at its own page and, unless that page opens, listed as gone on the
+        save's site-changes screen, where one y removes them all -- so a bad
+        fetch can put thousands of good entries in front of that y.
 
         This only reports and asks; the user decides whether to go on. It is
         deliberately not an automatic abort: a site genuinely shrinking is a
@@ -3529,9 +3262,6 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
                 if slug_key(self.get_series_slug_from_url(s.get("link", ""))) not in existing_slugs
             ]
             if new_titles:
-                new_titles, _ = self._filter_new_entries([{"title": t, "url": ""} for t in new_titles], account_series)
-                new_titles = [s["title"] for s in new_titles]
-            if new_titles:
                 print(f"\nℹ {len(new_titles)} new series detected:")
                 for t in new_titles[:10]:
                     print(f"  + {t}")
@@ -3573,7 +3303,6 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
                 return
             self.all_discovered_series = all_series
             self._check_ignored_vs_catalog(all_series)
-            self._check_index_vs_catalog(all_series, quiet=True)
             existing_slugs = self.load_existing_slugs()
             ignored_slugs = self.get_ignored_slugs()
             new_list = [
@@ -3582,17 +3311,10 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
                 if slug_key(self.get_series_slug_from_url(s.get("link", ""))) not in existing_slugs
                 and slug_key(self.get_series_slug_from_url(s.get("link", ""))) not in ignored_slugs
             ]
-            new_list, rename_titles = self._filter_new_entries(new_list, all_series)
-            if rename_titles:
-                print(f"\nℹ {len(rename_titles)} possible rename(s) of vanished series (still scraped):")
-                for t in sorted(rename_titles)[:10]:
-                    print(f"  ~ {t}")
-                if len(rename_titles) > 10:
-                    print(f"  ... and {len(rename_titles) - 10} more")
-                print()
             print(f"→ New series to scrape: {len(new_list)} (out of {len(all_series)})")
             if not new_list:
-                print("✓ No new series detected — nothing to scrape")
+                # Not a failure: the save that follows still compares the
+                # index with this list and says whether they are in sync.
                 return
             if len(new_list) <= 50:
                 for s in new_list:
@@ -3612,7 +3334,6 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
         ignored_slugs = self.get_ignored_slugs()
         print(f"✓ Found {len(all_series)} series")
         self._check_ignored_vs_catalog(all_series)
-        self._check_index_vs_catalog(all_series, quiet=True)
 
         # New series detection
         existing_slugs = self.load_existing_slugs()
@@ -3622,23 +3343,12 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
             if slug_key(self.get_series_slug_from_url(s.get("link", ""))) not in existing_slugs
             and slug_key(self.get_series_slug_from_url(s.get("link", ""))) not in ignored_slugs
         ]
-        new_titles, rename_titles = self._filter_new_entries([{"title": t, "url": ""} for t in new_titles], all_series)
-        new_titles = [s["title"] for s in new_titles]
-        if new_titles or rename_titles:
-            print(
-                f"\nℹ {len(new_titles)} new series detected "
-                f"({len(rename_titles)} possible rename(s) of vanished series, still scraped):"
-            )
+        if new_titles:
+            print(f"\nℹ {len(new_titles)} new series detected:")
             for t in new_titles[:10]:
                 print(f"  + {t}")
             if len(new_titles) > 10:
                 print(f"  ... and {len(new_titles) - 10} more")
-            if rename_titles:
-                print("  Possible renames of vanished series (still scraped):")
-                for t in sorted(rename_titles)[:10]:
-                    print(f"    ~ {t}")
-                if len(rename_titles) > 10:
-                    print(f"    ... and {len(rename_titles) - 10} more")
             print()
 
         if ignored_slugs:

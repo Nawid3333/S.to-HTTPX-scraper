@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import shutil
-import webbrowser
 from collections import defaultdict
 from datetime import datetime
 from typing import Any, TypeVar
@@ -1245,374 +1244,6 @@ def _format_subscription_and_watchlist_changes(changes):
     return "\n".join(lines)
 
 
-def _detect_episode_count_mismatches(old_data, new_dict):
-    """Detect episode count mismatches with detailed per-season analysis.
-
-    Performs comprehensive validation:
-    1. Total episode count differences
-    2. Season count changes (added/removed/changed)
-    3. Per-season episode count differences
-    4. Episode title changes
-    5. Watched status inconsistencies
-
-    Returns list of detailed mismatch reports.
-    """
-    old_map = _key_series(old_data) if isinstance(old_data, list) else dict(old_data or {})
-
-    # Build old lookup by stable match key; also keep a title-only fallback.
-    old_by_key: dict[str, dict] = {}
-    for title, entry in old_map.items():
-        key = _series_match_key(title, entry.get("url", entry.get("link", "")))
-        old_by_key[key] = entry
-
-    mismatches = []
-    for title, new_entry in new_dict.items():
-        new_key = _series_match_key(title, new_entry.get("url", new_entry.get("link", "")))
-        old_entry = old_by_key.get(new_key)
-
-        if old_entry is None:
-            # Legacy fallback: try exact title match for old indexes without slug data.
-            old_entry = old_map.get(title)
-
-        if old_entry is None:
-            continue
-
-        # If the URL slug changed, this is likely a rename; let vanished/rename logic handle it.
-        old_slug = _extract_slug(old_entry)
-        new_slug = _extract_slug(new_entry)
-        if old_slug and new_slug and old_slug != new_slug:
-            continue
-
-        old_total, old_watched = get_episode_counts(old_entry)
-        new_total = new_entry.get("total_episodes", 0)
-        new_watched = new_entry.get("watched_episodes", 0)
-
-        if old_total == 0 and new_total == 0:
-            continue
-
-        mismatch_details = {
-            "title": title,
-            "severity": "info",
-            "issues": [],
-        }
-
-        # 1. Check total episode count difference
-        if old_total != new_total:
-            diff = new_total - old_total
-            # Scale first, then round: rounding the ratio to 3 places quantised
-            # the result to 0.1% steps and left float noise like 33.30000000004.
-            denominator = max(old_total, new_total)
-            percent_diff = round(diff / denominator * 100, 1) if denominator > 0 else 0
-            mismatch_details["issues"].append(
-                {
-                    "type": "total_episode_count",
-                    "old": old_total,
-                    "new": new_total,
-                    "diff": diff,
-                    "percent_diff": percent_diff,
-                }
-            )
-            # Only flag EPISODE LOSS as critical (disappearance)
-            # Episode additions are normal (weekly releases), not a warning
-            if new_total < old_total:
-                # Episodes disappeared
-                mismatch_details["severity"] = "critical"
-
-        # 2. Check season count changes
-        old_seasons = {s.get("season"): s for s in old_entry.get("seasons", [])}
-        new_seasons = {s.get("season"): s for s in new_entry.get("seasons", [])}
-
-        old_season_labels = set(old_seasons.keys())
-        new_season_labels = set(new_seasons.keys())
-
-        if old_season_labels != new_season_labels:
-            removed = old_season_labels - new_season_labels
-            added = new_season_labels - old_season_labels
-            mismatch_details["issues"].append(
-                {
-                    "type": "season_structure_change",
-                    "seasons_removed": sorted(removed),
-                    "seasons_added": sorted(added),
-                }
-            )
-            if removed:
-                mismatch_details["severity"] = "critical"
-
-        # 3. Per-season episode count analysis
-        season_issues = []
-        for season_label in old_season_labels & new_season_labels:
-            old_season = old_seasons[season_label]
-            new_season = new_seasons[season_label]
-
-            old_season_eps = old_season.get("episodes", [])
-            new_season_eps = new_season.get("episodes", [])
-            old_season_count = len(old_season_eps)
-            new_season_count = len(new_season_eps)
-
-            if old_season_count != new_season_count:
-                diff = new_season_count - old_season_count
-                season_issues.append(
-                    {
-                        "season": season_label,
-                        "old_count": old_season_count,
-                        "new_count": new_season_count,
-                        "diff": diff,
-                    }
-                )
-
-        if season_issues:
-            mismatch_details["issues"].append(
-                {
-                    "type": "per_season_episode_mismatch",
-                    "seasons": season_issues,
-                }
-            )
-            if any(abs(s["diff"]) > 10 for s in season_issues):
-                mismatch_details["severity"] = "critical"
-
-        # 4. Check episode title changes (only if titles exist)
-        title_changes = []
-        for season_label in old_season_labels & new_season_labels:
-            old_season = old_seasons[season_label]
-            new_season = new_seasons[season_label]
-            old_eps_by_num = {ep.get("number"): ep for ep in old_season.get("episodes", [])}
-            new_eps_by_num = {ep.get("number"): ep for ep in new_season.get("episodes", [])}
-
-            for ep_num in old_eps_by_num.keys() & new_eps_by_num.keys():
-                old_ep = old_eps_by_num[ep_num]
-                new_ep = new_eps_by_num[ep_num]
-                old_title = old_ep.get("title_ger") or old_ep.get("title_eng") or old_ep.get("title", "")
-                new_title = new_ep.get("title_ger") or new_ep.get("title_eng") or new_ep.get("title", "")
-
-                if old_title and new_title and old_title != new_title:
-                    title_changes.append(
-                        {
-                            "season": season_label,
-                            "episode": ep_num,
-                            "old_title": old_title[:50],
-                            "new_title": new_title[:50],
-                        }
-                    )
-
-        if title_changes:
-            mismatch_details["issues"].append(
-                {
-                    "type": "episode_title_changes",
-                    "count": len(title_changes),
-                    "samples": title_changes[:3],
-                }
-            )
-
-        # 5. Check watched status inconsistencies - ALWAYS flag if watched > total
-        if new_total > 0 and new_watched > new_total:
-            mismatch_details["issues"].append(
-                {
-                    "type": "watched_status_inconsistency",
-                    "old_watched": old_watched,
-                    "new_watched": new_watched,
-                    "new_total": new_total,
-                    "description": "More episodes marked watched than total episodes (data corruption?)",
-                }
-            )
-            mismatch_details["severity"] = "critical"
-
-        # 6. Sanity check: unwatched episode calculation
-        new_unwatched_stored = new_entry.get("unwatched_episodes", 0)
-        new_unwatched_calculated = max(0, new_total - new_watched)
-        if new_unwatched_stored != new_unwatched_calculated:
-            mismatch_details["issues"].append(
-                {
-                    "type": "unwatched_calculation_mismatch",
-                    "expected": new_unwatched_calculated,
-                    "stored": new_unwatched_stored,
-                    "description": "Unwatched episodes field doesn't match (total - watched)",
-                }
-            )
-            if mismatch_details["severity"] == "info":
-                mismatch_details["severity"] = "warning"
-
-        # 7. Watched count drop
-        if new_watched < old_watched:
-            mismatch_details["issues"].append(
-                {
-                    "type": "watched_count_drop",
-                    "old_watched": old_watched,
-                    "new_watched": new_watched,
-                }
-            )
-            if mismatch_details["severity"] == "info":
-                mismatch_details["severity"] = "warning"
-
-        # Only report if there are actual issues
-        if mismatch_details["issues"]:
-            mismatches.append(mismatch_details)
-
-    return mismatches
-
-
-def _extract_critical_series_for_rescrape(mismatches, old_data, active_site_url=None):
-    """Extract critical series and their URLs for rescraping.
-
-    Returns:
-        dict with 'urls', 'titles', and 'series' keys for critical issues
-    """
-    critical = [m for m in mismatches if m["severity"] == "critical"]
-    if not critical:
-        return {"urls": [], "titles": [], "series": {}}
-
-    old_map = _key_series(old_data) if isinstance(old_data, list) else dict(old_data or {})
-
-    base_url = (active_site_url or SITE_URL).rstrip("/")
-    urls = []
-    titles = []
-    series_data = {}
-
-    for mismatch in critical:
-        title = mismatch["title"]
-        entry = old_map.get(title) or {}
-        url = entry.get("url") or entry.get("link")
-        if not url:
-            # Skipped from both lists, not just urls: main.py zips the two
-            # into the retry list, so a title without a URL used to shift
-            # every later title onto the wrong series' URL.
-            logger.warning("Cannot rescrape %s: the index has no URL for it", title)
-            continue
-        if not url.startswith("http"):
-            url = f"{base_url}{url}"
-        titles.append(title)
-        urls.append(url)
-        series_data[title] = entry
-
-    return {
-        "urls": urls,
-        "titles": titles,
-        "series": series_data,
-    }
-
-
-def _prompt_episode_mismatches(mismatches, old_data=None, active_site_url=None):
-    """Prompt user for warning/critical issues with option to rescrape & replace critical ones.
-
-    Returns:
-        tuple: (proceed: bool, rescrape_data: dict or None)
-        - proceed: Whether to merge despite issues
-        - rescrape_data: Dict with 'urls', 'titles' if user chose to rescrape critical series
-    """
-    if not mismatches:
-        return True, None
-
-    critical = [m for m in mismatches if m["severity"] == "critical"]
-    warning = [m for m in mismatches if m["severity"] == "warning"]
-    info = [m for m in mismatches if m["severity"] == "info"]
-
-    if not critical and not warning:
-        if info:
-            logger.debug("Auto-approved %d minor index updates", len(info))
-        return True, None
-
-    def _format_mismatch_issue(issue):
-        """Format a single issue into readable text."""
-        lines = []
-        if issue["type"] == "season_structure_change":
-            if issue.get("seasons_removed"):
-                lines.append(f"   → Seasons removed: {', '.join(issue['seasons_removed'])}")
-            if issue.get("seasons_added"):
-                lines.append(f"   → Seasons added: {', '.join(issue['seasons_added'])}")
-        elif issue["type"] == "total_episode_count":
-            lines.append(
-                f"   → Episodes: {issue['old']} → {issue['new']} ({issue['diff']:+d}, {issue['percent_diff']}%)"
-            )
-        elif issue["type"] == "per_season_episode_mismatch":
-            for s in issue["seasons"]:
-                lines.append(f"   → S{s['season']}: {s['old_count']} → {s['new_count']} eps ({s['diff']:+d})")
-        elif issue["type"] == "watched_status_inconsistency":
-            lines.append(f"   → CORRUPTION: Watched ({issue['old_watched']}) > Total ({issue['new_total']})")
-        elif issue["type"] == "watched_count_drop":
-            diff = issue["new_watched"] - issue["old_watched"]
-            lines.append(f"   → Watched drop: {issue['old_watched']} → {issue['new_watched']} ({diff:+d})")
-        elif issue["type"] == "episode_title_changes":
-            lines.append(f"   → {issue['count']} episode title(s) changed")
-            for s in issue.get("samples", []):
-                lines.append(f'     [{s["season"]}] Ep {s["episode"]}: "{s["old_title"]}" → "{s["new_title"]}"')
-        elif issue["type"] == "unwatched_calculation_mismatch":
-            lines.append(f"   → Calculation error: Expected unwatched {issue['expected']}, stored {issue['stored']}")
-        else:
-            lines.append(f"   → {issue['type']}")
-        return lines
-
-    def _format_mismatch_entry(mismatch):
-        """Format a complete mismatch entry (title + all issues)."""
-        lines = [f" {mismatch['title']}"]
-        for issue in mismatch["issues"]:
-            lines.extend(_format_mismatch_issue(issue))
-        return "\n".join(lines)
-
-    term_w = max(shutil.get_terminal_size().columns - 2, 40)
-    print("\n" + "━" * term_w)
-    print("DATA INTEGRITY CHECK")
-    print("━" * term_w)
-
-    # Write integrity check issues to file only (no console logging)
-    if critical + warning:
-        try:
-            log_file = os.path.join(os.path.dirname(__file__), "..", "logs", "integrity_check.log")
-            os.makedirs(os.path.dirname(log_file), exist_ok=True)
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(f"\n[{datetime.now().isoformat()}] Integrity Check\n")
-                f.write(f"Critical: {len(critical)}, Warnings: {len(warning)}\n")
-                for m in critical:
-                    f.write(f"  CRITICAL - {m['title']}: {len(m['issues'])} issue(s)\n")
-                for m in warning:
-                    f.write(f"  WARNING - {m['title']}: {len(m['issues'])} issue(s)\n")
-        except Exception:
-            pass  # Silent fail for logging
-
-    # Show CRITICAL issues with pagination
-    if critical:
-        print(f"\nCRITICAL ISSUES ({len(critical)})")
-        print("─" * term_w)
-
-        formatted_critical = [_format_mismatch_entry(m) for m in critical]
-        paginate_list(formatted_critical, lambda x: x, page_size=3)
-
-    # Show WARNING issues with pagination
-    if warning:
-        print(f"\nWARNINGS ({len(warning)})")
-        print("─" * term_w)
-
-        formatted_warnings = [_format_mismatch_entry(m) for m in warning]
-        paginate_list(formatted_warnings, lambda x: x, page_size=5)
-
-    print("\n" + "━" * term_w)
-
-    # Offer options for critical issues
-    if critical:
-        print("\nOPTIONS")
-        print("─" * term_w)
-        print("1) Proceed with merge despite issues")
-        # Nothing is deleted on this answer: see replace_critical_series.
-        print(f"2) Rescrape {len(critical)} critical series, then replace each one you approve")
-        print("3) Cancel (discard all changes)\n")
-        choice = term.ask("Choose option (1-3): ", ("1", "2", "3"), safe="3")
-
-        if choice == "2":
-            # Extract URLs for rescraping
-            rescrape_data = _extract_critical_series_for_rescrape(critical, old_data, active_site_url=active_site_url)
-            if rescrape_data["urls"]:
-                print(f"\nWill rescrape {len(rescrape_data['urls'])} critical series")
-                return False, rescrape_data  # False = don't merge now, rescrape instead
-            else:
-                print("\nCould not extract URLs for critical series")
-                return False, None
-        elif choice == "3":
-            return False, None
-        # Default or choice '1': proceed
-    else:
-        return term.confirm("\n" + term.danger("Proceed with merge despite warnings?") + term.dim(" (y/n): ")), None
-
-    return True, None
-
-
 def _cascade_declined_new_content(changes, allowed):
     """Drop state changes that belong to new content the user just declined.
 
@@ -1643,6 +1274,9 @@ def _prompt_change_confirmations(changes, new_dict):
         # Readers default an ABSENT flag to True: only an explicit refusal
         # keeps content out, so a caller that predates these gates still
         # stores everything, exactly as it did before.
+        # New series are settled on the site-changes screen before the diff
+        # (_review_site_changes), so none reach this point; were one to, the
+        # merge leaves it out and the next scrape shows it there.
         "new_series": False,
         "new_episodes": False,
         "watched": False,
@@ -1685,25 +1319,6 @@ def _prompt_change_confirmations(changes, new_dict):
             print(formatter(item))
         print("-" * 70)
         return term.confirm(f"\n{prompt_text} (y/n): ")
-
-    if changes["new_series"]:
-
-        def _fmt_new_series(title):
-            series = new_dict.get(title) or {}
-            total_ep, watched_ep = get_episode_counts(series)
-            sub = "✓" if series.get("subscribed") else "✗"
-            wl = "✓" if series.get("watchlist") else "✗"
-            return f"  [+] {title}: {watched_ep}/{total_ep} watched (Sub:{sub} WL:{wl})"
-
-        if _show_and_confirm(
-            f"[NEW SERIES] {len(changes['new_series'])} series not yet in the index",
-            changes["new_series"],
-            _fmt_new_series,
-            "Add these new series to the index?",
-        ):
-            allowed["new_series"] = True
-        else:
-            print("  -> New series will NOT be added (offered again next scrape)")
 
     if changes["new_episodes"]:
         lines = _build_episode_lines(changes["new_episodes"], new_dict, prefix="[+]")
@@ -2179,177 +1794,38 @@ def _extract_slug(entry):
     return None
 
 
-def _series_match_key(title: str, url_or_slug: str = "") -> str:
-    """Return a stable match key combining normalized title and URL slug.
+def _new_index_entry(entry, now):
+    """Return the index entry for a series the site added, exactly as scraped.
 
-    This prevents similarly-named series (e.g. "Der Unsichtbare" variants)
-    from being confused during critical-episode mismatch detection.
+    Laid out the way the merge lays out every index entry, with its counters
+    derived from the episode lists. The site is the record, so the watched
+    episodes and the Sub/WL flags it shows are taken over as they are.
     """
-    title_key = _normalize_match_key(title)
-    slug = ""
-    if url_or_slug:
-        raw = url_or_slug.lower()
-        raw = re.sub(r"https?://[^/]+", "", raw)
-        raw = re.sub(r"/serie/", " ", raw)
-        raw = re.sub(r"[^a-z0-9\-]", " ", raw)
-        slug = " ".join(sorted({t for t in raw.split("-") if len(t) > 2}))
-    parts = [p for p in (title_key, slug) if p]
-    return " | ".join(parts)
-
-
-def remove_series_from_index(index_file, series_to_remove):
-    """Remove the given index entries from the index file.
-
-    Entries are matched on title and slug together (see _series_identity).
-    Matching on title alone deleted every series sharing the title, including
-    ones the user never saw in the prompt. Atomically writes back and returns
-    the number of entries actually removed.
-    """
-    if not series_to_remove or not os.path.exists(index_file):
-        return 0
-    removal_set = {_series_identity(entry) for entry in series_to_remove}
-    try:
-        data = _index_file_entries(_read_index_json(index_file))
-        filtered = [entry for entry in data if not (isinstance(entry, dict) and _series_identity(entry) in removal_set)]
-        removed = len(data) - len(filtered)
-
-        if removed > 0:
-            _atomic_write_json(index_file, filtered)
-            logger.info(
-                "Removed %d vanished series from index: %s",
-                removed,
-                list(removal_set)[:10],
-            )
-        return removed
-    except (ValueError, OSError) as e:
-        # ValueError covers JSON and encoding errors alike. Nothing was
-        # written, so the file is as it was; say so rather than report 0.
-        print(f"  ✗ The index file could not be read, so nothing was removed: {_describe_read_error(e)}")
-        logger.error("remove_series_from_index could not read %s: %s", index_file, e)
-        return 0
-
-
-def _replacement_index_entry(old_entry, new_entry, now):
-    """Return the index entry for a confirmed replacement.
-
-    The site's data is the record, so the entry is the replacement as scraped,
-    laid out the way the merge lays out a newly added series, with its
-    counters derived from the episode lists. Only the date the series was
-    first indexed carries over from the entry it replaces, because it is the
-    same series.
-    """
-    seasons = copy.deepcopy(new_entry.get("seasons", []))
+    seasons = fast_copy(entry.get("seasons", []))
     for season in seasons:
         if isinstance(season, dict):
             sync_season_counts(season)
     total_eps, watched_eps = get_episode_counts({"seasons": seasons})
-    duration = new_entry.get("scrape_duration_seconds")
+    duration = entry.get("scrape_duration_seconds")
     return {
-        "url": new_entry.get("url", ""),
-        "link": new_entry.get("link", ""),
-        "subscribed": bool(new_entry.get("subscribed")),
-        "watchlist": bool(new_entry.get("watchlist")),
-        "title": new_entry.get("title", ""),
-        "title_ger": new_entry.get("title_ger", ""),
-        "title_eng": new_entry.get("title_eng", ""),
-        "alt_titles": new_entry.get("alt_titles", []),
+        "url": entry.get("url", ""),
+        "link": entry.get("link", ""),
+        "subscribed": bool(entry.get("subscribed")),
+        "watchlist": bool(entry.get("watchlist")),
+        "title": entry.get("title", ""),
+        "title_ger": entry.get("title_ger", ""),
+        "title_eng": entry.get("title_eng", ""),
+        "alt_titles": list(entry.get("alt_titles", [])),
         "total_seasons": len(seasons),
         "total_episodes": total_eps,
         "watched_episodes": watched_eps,
         "unwatched_episodes": total_eps - watched_eps,
-        "avg_scrape_seconds": round(duration, 3) if isinstance(duration, (int, float)) and duration > 0 else None,
-        "added_date": old_entry.get("added_date") or now,
+        "added_date": now,
         "last_updated": now,
         "seasons": seasons,
+        "avg_scrape_seconds": float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
         "scrape_duration_seconds": duration,
     }
-
-
-def replace_series_in_index(index_file, replacements):
-    """Swap vanished index entries for their confirmed replacements, in one write.
-
-    *replacements* is a list of (old_entry, new_entry) pairs; new_entry is the
-    replacement as the site showed it when the user confirmed. The old entry
-    is matched on title and slug, as remove_series_from_index does, and the
-    replacement takes its place -- unless the index already holds the
-    replacement's URL. Then only the old entry goes, and the existing one is
-    left for the scrape's own merge to update under its own prompts.
-
-    Removal and insertion share one atomic write. Deleting here and leaving
-    the addition to the later new-series prompt would lose the series the
-    moment that prompt was declined.
-
-    The replacement may also be the same series read again, at the same
-    link -- the integrity check's rescrape (replace_critical_series). The
-    entries being replaced therefore do not count as already holding their
-    replacement's URL; only the rest of the index does.
-
-    Returns (removed, added).
-    """
-    if not replacements or not os.path.exists(index_file):
-        return 0, 0
-    try:
-        data = _index_file_entries(_read_index_json(index_file))
-        new_by_old = {_series_identity(old): new for old, new in replacements}
-        indexed_slugs = {
-            _extract_slug(entry)
-            for entry in data
-            if isinstance(entry, dict) and _series_identity(entry) not in new_by_old
-        } - {None}
-        now = datetime.now().isoformat()
-        result = []
-        removed = added = 0
-        for entry in data:
-            new_entry = new_by_old.get(_series_identity(entry)) if isinstance(entry, dict) else None
-            if new_entry is None:
-                result.append(entry)
-                continue
-            removed += 1
-            slug = _extract_slug(new_entry)
-            if slug is None or slug in indexed_slugs:
-                continue
-            indexed_slugs.add(slug)
-            result.append(_replacement_index_entry(entry, new_entry, now))
-            added += 1
-
-        if removed > 0:
-            _atomic_write_json(index_file, result)
-            logger.info(
-                "Replaced %d vanished series in index (%d replacement(s) added): %s",
-                removed,
-                added,
-                [(old.get("url"), new.get("url")) for old, new in replacements][:10],
-            )
-        return removed, added
-    except (ValueError, OSError) as e:
-        print(f"  ✗ The index file could not be read, so nothing was replaced: {_describe_read_error(e)}")
-        logger.error("replace_series_in_index could not read %s: %s", index_file, e)
-        return 0, 0
-
-
-def _refresh_run_entries(new_data, fresh_entries):
-    """Put re-scraped replacements over this run's older copies, in place.
-
-    The save that follows the vanished table diffs this run's data against
-    the index. A replacement the user fixed on the site and re-scraped at the
-    prompt would otherwise be diffed in the state the run first read, and the
-    save would offer to undo the fix it had just been shown.
-    """
-    fresh_by_slug = {}
-    for entry in fresh_entries:
-        slug = _extract_slug(entry)
-        if slug is not None:
-            fresh_by_slug[slug] = entry
-    if isinstance(new_data, list):
-        for idx, entry in enumerate(new_data):
-            slug = _extract_slug(entry) if isinstance(entry, dict) else None
-            if slug in fresh_by_slug:
-                new_data[idx] = fresh_by_slug[slug]
-    elif isinstance(new_data, dict):
-        for key, entry in list(new_data.items()):
-            slug = _extract_slug(entry) if isinstance(entry, dict) else None
-            if slug in fresh_by_slug:
-                new_data[key] = fresh_by_slug[slug]
 
 
 # English filler words plus German articles/prepositions/conjunctions -- this
@@ -2536,647 +2012,26 @@ def _episode_overlap(old_entry, new_entry) -> float:
     return len(old_titles & _distinctive_episode_titles(new_entry)) / len(old_titles)
 
 
-def _rename_candidates(new_dict, old_data):
-    """Return the entries of *new_dict* that could replace a vanished series.
+def _save_vanished_series_report(removed, index_file):
+    """List the series just removed as gone from the site, for the user's own notes.
 
-    Only a series whose URL the index does not hold yet can be one. A full
-    scrape hands back every series it read, not just the new ones, and pairing
-    against all of them offered long-indexed series as "new counterparts" and
-    listed the whole catalogue as new series not linked to vanished entries.
-    Anything that is not a scrape result is left out too -- the "_error"
-    placeholders a run keeps for series it failed to read, and catalogue
-    stubs: neither carries episodes, so there is nothing to compare.
+    *removed* holds (title, url, progress) per series. Written to
+    data/vanished_series_report.json beside the index, replacing the last list.
     """
-    indexed = {_extract_slug(entry) for entry in (old_data or {}).values()} - {None}
-    return {
-        key: entry
-        for key, entry in (new_dict or {}).items()
-        if _is_scrape_result(entry) and _extract_slug(entry) not in indexed
-    }
-
-
-def _match_vanished_to_new(vanished_entries, new_dict, old_data=None):
-    """Pair each vanished series with the best matching new series, if any.
-
-    A candidate qualifies on its title (a score of at least 0.75) or on its
-    episodes: when *old_data* holds the vanished entry, a new series carrying
-    nearly all of its distinctive episode titles is paired even though the
-    title changed beyond what the title score can see. Episode evidence
-    outranks a title-only match, since a similar name is common and the same
-    episode list is not.
-
-    Args:
-        vanished_entries: list of (title, reason, url) tuples. A bare
-            (title, url) pair is also accepted, so an older report or a
-            caller that has no vanish reason cannot break the pairing.
-        new_dict: dict title -> series data for newly scraped series.
-        old_data: optional dict title -> index entry, keyed like the vanished
-            titles. Without it, pairing falls back to titles alone.
-
-    Returns:
-        list of (vanished_title, vanished_url, new_title, new_url, reason)
-        tuples. `reason` here is the match quality -- 'exact', 'strong',
-        'weak', 'episodes' (paired on episode titles alone), or None -- not
-        the vanish reason that came in.
-    """
-    new_titles = list(new_dict.keys())
-    used_new = set()
-    matched = []
-
-    for item in vanished_entries:
-        if len(item) == 3:
-            v_title, _vanish_reason, v_url = item
-        else:
-            v_title, v_url = item
-        old_entry = (old_data or {}).get(v_title) or {}
-
-        best = None
-        best_rank = None
-        best_idx = -1
-
-        for idx, n_title in enumerate(new_titles):
-            if idx in used_new:
-                continue
-            n_data = new_dict[n_title]
-            n_url = n_data.get("url", n_data.get("link", ""))
-            score = _score_match(v_title, v_url, n_title, n_url)
-            by_episodes = bool(old_entry) and _episode_overlap(old_entry, n_data) >= _EPISODE_EVIDENCE_FLOOR
-            if score < 0.75 and not by_episodes:
-                continue
-            rank = (by_episodes, score)
-            if best_rank is None or rank > best_rank:
-                best = n_title
-                best_rank = rank
-                best_idx = idx
-
-        if best_rank is not None:
-            used_new.add(best_idx)
-            n_data = new_dict[best]
-            n_url = n_data.get("url", n_data.get("link", ""))
-            best_score = best_rank[1]
-            if best_score >= 0.95:
-                reason = "exact"
-            elif best_score >= 0.85:
-                reason = "strong"
-            elif best_score >= 0.75:
-                reason = "weak"
-            else:
-                reason = "episodes"
-            matched.append((v_title, v_url, best, n_url, reason))
-        else:
-            matched.append((v_title, v_url, None, None, None))
-
-    # Append any unmatched new series as "extra" rows
-    for idx, n_title in enumerate(new_titles):
-        if idx not in used_new:
-            n_data = new_dict[n_title]
-            n_url = n_data.get("url", n_data.get("link", ""))
-            matched.append((None, None, n_title, n_url, "extra"))
-
-    return matched
-
-
-def _format_vanished_new_table(matched):
-    """Return (table_lines, extra_lines) for the vanished/new comparison."""
-    if not matched:
-        return [], []
-
-    paired_rows = []
-    extra_rows = []
-    total_vanished = 0
-    for v_title, v_url, n_title, n_url, reason in matched:
-        if reason == "extra" or not v_title:
-            extra_rows.append((n_title or "", n_url or ""))
-            continue
-        total_vanished += 1
-        if not n_title:
-            # No candidate cleared the pairing floor -- counted below as
-            # unmatched, but not printed as a row with blank columns.
-            continue
-        paired_rows.append((v_title or "", v_url or "", n_title or "", n_url or "", reason or ""))
-
-    matched_count = len(paired_rows)
-    unmatched_count = total_vanished - matched_count
-    if total_vanished == 0:
-        status = "  No vanished series to match."
-    elif unmatched_count == 0:
-        status = f"  Matched: {matched_count}/{total_vanished} vanished series (complete ✓)"
-    else:
-        status = f"  Matched: {matched_count}/{total_vanished} vanished series ({unmatched_count} unmatched ⚠)"
-
-    if not paired_rows:
-        return [status], _format_extra_new_series_lines(extra_rows)
-
-    gap = "  │  "
-    term_w = max(shutil.get_terminal_size().columns, 80)
-    usable = max(term_w - len(gap) - 2, 40)  # 2 leading spaces
-    max_col = usable // 2
-    left_w = min(
-        max(
-            max((max(len(t), len(u)) for t, u, _, _, _ in paired_rows), default=0),
-            len("Vanished (old)"),
-        ),
-        max_col,
-    )
-    right_w = min(
-        max(
-            max((max(len(t), len(u)) for _, _, t, u, _ in paired_rows), default=0),
-            len("New counterpart"),
-        ),
-        max_col,
-    )
-
-    def _trunc(text, width):
-        if len(text) <= width:
-            return text
-        return text[: width - 1] + "…"
-
-    lines = []
-    header = f"  {'#':>3}  {'Vanished (old)':<{left_w}}{gap}{'New counterpart':<{right_w}}"
-    lines.append(header)
-    lines.append(f"  {'─' * 5}{'─' * left_w}{gap}{'─' * right_w}")
-    for i, (lt, lu, rt, ru, reason) in enumerate(paired_rows, 1):
-        reason_tag = f" [{reason}]" if reason and reason != "exact" else ""
-        lines.append(f"  {i:>3}  {_trunc(lt, left_w):<{left_w}}{gap}{_trunc(rt, right_w):<{right_w}}{reason_tag}")
-        if lu or ru:
-            if lu:
-                lines.append(f"       {_trunc(lu, left_w):<{left_w}}{gap}{_trunc(ru, right_w):<{right_w}}")
-            else:
-                lines.append(f"       {'':<{left_w}}{gap}{_trunc(ru, right_w):<{right_w}}")
-        lines.append("")
-    lines.append(status)
-    return lines, _format_extra_new_series_lines(extra_rows)
-
-
-def _format_extra_new_series_lines(extra_rows):
-    """Return printable lines for new series with no vanished counterpart."""
-    if not extra_rows:
-        return []
-    lines = []
-    lines.append(f"\n  + {len(extra_rows)} new series not linked to vanished entries:")
-    for title, _url in extra_rows:
-        lines.append(f"    • {title}")
-    return lines
-
-
-def _save_vanished_series_report(vanished_entries, index_file):
-    """Save vanished-series entries to a JSON file for later review.
-
-    Writes to data/vanished_series_report.json alongside the index file.
-    """
-    if not index_file or not vanished_entries:
+    if not index_file or not removed:
         return
     try:
         report_path = os.path.join(os.path.dirname(index_file), "vanished_series_report.json")
         report = {
             "generated": datetime.now().isoformat(),
-            "count": len(vanished_entries),
-            "entries": [{"title": title, "reason": reason, "url": url} for title, reason, url in vanished_entries],
+            "count": len(removed),
+            "entries": [{"title": title, "url": url, "progress": progress} for title, url, progress in removed],
         }
-        with open(report_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
-        print(f"  📄 Vanished series report saved: {report_path}")
-        logger.info(
-            "Vanished series report saved with %d entries to %s",
-            len(vanished_entries),
-            report_path,
-        )
-    except Exception as exc:
-        logger.warning("Failed to save vanished series report: %s", exc)
-
-
-# Tabs are released in confirmed batches of this size. Every URL opened here
-# becomes a real window in the user's browser, and a bad catalogue fetch can
-# put thousands of entries on the vanished list.
-_BROWSER_TAB_BATCH = 20
-
-
-def _open_urls_for_comparison(old_url: str, new_url: str) -> int:
-    """Open old and new series URLs in the default browser.
-
-    Opens the new URL first (it is the current one) and then the old URL
-    so the user can compare them side-by-side. Returns the number opened.
-    """
-    urls = [u for u in (new_url, old_url) if u]
-    if not urls:
-        print("  ⚠ No URLs available to open.")
-        return 0
-    print("  Opening browser tabs...")
-    opened = 0
-    for url in urls:
-        try:
-            webbrowser.open(url, new=2)
-            print(f"    → {url}")
-            opened += 1
-        except Exception as exc:
-            logger.warning("Failed to open %s: %s", url, exc)
-            print(f"    ✗ Could not open: {url}")
-    return opened
-
-
-def _open_rows_in_browser(rows: list) -> int:
-    """Open every row's pair of URLs, in confirmed batches.
-
-    These are real browser windows, not fetches, so the cost lands on the
-    user's desktop rather than on the scrape: opening one tab per URL across a
-    long vanished list is how you lock up a machine. The total is stated first
-    and the tabs are released in batches that have to be confirmed.
-
-    Returns the number of tabs opened.
-    """
-    tab_count = sum(1 for row in rows for url in (row["v_url"], row["n_url"]) if url)
-    if not tab_count:
-        print("  ⚠ No URLs available to open.")
-        return 0
-
-    print(f"\n  This opens {tab_count} browser tab(s) for {len(rows)} entry(s).")
-    if not term.confirm("  Continue? (y/n): "):
-        print("  → Cancelled; no tabs opened.")
-        return 0
-
-    opened = 0
-    since_pause = 0
-    for row in rows:
-        if since_pause >= _BROWSER_TAB_BATCH:
-            if not term.confirm(f"  {opened} tab(s) open, {tab_count - opened} to go. Continue? (y/n): "):
-                print(f"  → Stopped after {opened} tab(s).")
-                return opened
-            since_pause = 0
-        just_opened = _open_urls_for_comparison(row["v_url"], row["n_url"])
-        opened += just_opened
-        since_pause += just_opened
-    return opened
-
-
-def _rescrape_rows(rows: list, scraper, old_data: dict) -> int:
-    """Re-verify rows' old and new URLs live, updating them in place.
-
-    Every row goes out in a single verification call, so the whole batch costs
-    one sign-in and one connection pool rather than one of each per row. The
-    results come back in input order, which is what pairs them back to rows.
-
-    Only trusts a fetched title when the page was actually reached:
-    verify_vanished_and_candidates returns every entry it was handed, with a
-    reachability flag, so a non-empty result says nothing on its own — the
-    flag is what separates "still there under a new name" from "really gone",
-    and None from both: a check that could not tell.
-
-    Returns how many rows were updated from a reachable page.
-    """
-    if not scraper:
-        for row in rows:
-            print(f"  ⚠ Cannot rescrape {row['v_title']}: no scraper available.")
-        return 0
-
-    actionable = []
-    for row in rows:
-        if row["v_url"]:
-            actionable.append(row)
-        else:
-            print(f"  ⚠ Cannot rescrape {row['v_title']}: no old URL available.")
-    if not actionable:
-        return 0
-
-    vanished = [(row["v_title"], row["v_url"]) for row in actionable]
-    candidate_rows = [row for row in actionable if row["new_entry"]]
-    candidates = [row["new_entry"] for row in candidate_rows]
-
-    if len(vanished) == 1:
-        print(f"\n  → Re-scraping: {vanished[0][1]}")
-    else:
-        print(f"\n  → Re-scraping {len(vanished)} old URLs in one pass (one sign-in)...")
-
-    try:
-        # asyncio.run is correct here rather than an await: this prompt is only
-        # reached from the synchronous CLI path (main._run_scrape_and_save ->
-        # show_vanished_series), so no event loop is running. If it ever moves
-        # under an async caller, this and the prompt itself have to become async.
-        verified_vanished, verified_candidates = asyncio.run(
-            scraper.verify_vanished_and_candidates(vanished, candidates)
-        )
-    except Exception as exc:
-        logger.warning("Live re-scrape of %d URL(s) failed: %s", len(vanished), exc)
-        print(f"  ✗ Re-scrape failed: {exc}")
-        return 0
-
-    # One result per entry is the contract; a short list would silently pair a
-    # row with another row's verdict, which is worse than reporting nothing.
-    if len(verified_vanished) != len(actionable) or len(verified_candidates) != len(candidate_rows):
-        logger.warning(
-            "Verification returned %d/%d vanished and %d/%d candidates; skipping row updates",
-            len(verified_vanished),
-            len(actionable),
-            len(verified_candidates),
-            len(candidate_rows),
-        )
-        print("  ✗ Re-scrape returned an unexpected number of results; nothing was changed.")
-        return 0
-
-    updated = set()
-    for row, (new_v_title, new_v_url, reachable) in zip(actionable, verified_vanished, strict=True):
-        v_title = row["v_title"]
-        if reachable:
-            # Only the displayed title follows the site. The row still stands
-            # for the same index entry, so old_entry and the row's key stay put:
-            # looking the entry up again by the fetched title found a different
-            # series whenever another one already used that title.
-            row["v_title"] = new_v_title
-            row["v_url"] = new_v_url or row["v_url"]
-            print(f"  ✓ {v_title}: old URL still reachable. Title now: {new_v_title}")
-            updated.add(id(row))
-        elif reachable is None:
-            # A timeout or a 5xx says nothing about the series. This used to
-            # share the branch below, so one bad moment on the site was
-            # announced as "really gone" right before the delete decision.
-            print(f"  ⚠ {v_title}: old URL could not be checked right now — nothing changed; try again later.")
-        else:
-            print(f"  ✗ {v_title}: old URL not reachable — the series really is gone.")
-
-    for row, verified_new in zip(candidate_rows, verified_candidates, strict=True):
-        v_title = row["v_title"]
-        if verified_new.get("_verified_reachable"):
-            row["n_title"] = verified_new.get("title", row["n_title"])
-            row["n_url"] = verified_new.get("url", verified_new.get("link", row["n_url"]))
-            row["new_entry"] = verified_new
-            print(f"  ✓ {v_title}: new candidate verified: {row['n_title']} @ {row['n_url']}")
-            updated.add(id(row))
-        else:
-            error = verified_new.get("_verified_error")
-            suffix = f" ({error})" if error else ""
-            print(f"  ✗ {v_title}: new candidate could not be verified{suffix}.")
-
-    return len(updated)
-
-
-def _rescrape_row(row: dict, scraper, old_data: dict) -> bool:
-    """Re-verify a single row. Returns True when it was updated."""
-    return _rescrape_rows([row], scraper, old_data) > 0
-
-
-def _fetch_series_live(scraper, url: str) -> dict | None:
-    """Scrape one series by URL right now; return its entry, or None on failure."""
-    if scraper is None:
-        print("  ⚠ No scraper available to read it from the site.")
-        return None
-    print(f"  → Scraping {url} ...")
-    try:
-        # asyncio.run for the same reason as in _rescrape_rows: this prompt is
-        # only reached from the synchronous CLI path, so no loop is running.
-        entry = asyncio.run(scraper.fetch_series(url))
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-        logger.warning("Live scrape of replacement %s failed: %s", url, exc)
-        print(f"  ✗ Could not scrape it: {exc}")
-        return None
-    if not isinstance(entry, dict) or entry.get("_error"):
-        reason = entry.get("_error_reason") if isinstance(entry, dict) else None
-        print(f"  ✗ Could not scrape it{': ' + reason if reason else ''}.")
-        return None
-    return entry
-
-
-def _episode_ranges(numbers) -> str:
-    """Return episode numbers as compact ranges: [1, 2, 3, 7] -> "1-3, 7"."""
-    ranges = []
-    for number in sorted(numbers):
-        if ranges and number == ranges[-1][1] + 1:
-            ranges[-1][1] = number
-        else:
-            ranges.append([number, number])
-    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
-
-
-def _replacement_differences(old_entry: dict, new_entry: dict) -> tuple[list[str], int]:
-    """Compare an index entry with the site's entry for its replacement.
-
-    Seasons are paired by label and episodes by number; for each pair the
-    episode list, the titles and the watched state are compared, and so are
-    the Sub/WL flags on the sites that have them. The site is the record: this
-    only reports where the index and the site disagree, so the user can fix the
-    site and read it again before anything replaces the old entry.
-
-    Returns (lines, differences): one line per season or flag, plus indented
-    detail lines, and how many individual differences were found. Zero means
-    the site shows exactly what the index holds.
-    """
-
-    def by_label(entry):
-        seasons = {}
-        for season in (entry or {}).get("seasons", []):
-            if isinstance(season, dict):
-                seasons[str(season.get("season", "?"))] = season
-        return seasons
-
-    def by_number(season):
-        episodes = {}
-        for position, ep in enumerate(_counted_episodes(season)):
-            number = ep.get("number")
-            episodes[number if isinstance(number, int) else -(position + 1)] = ep
-        return episodes
-
-    def counts(episodes):
-        return f"{len(episodes)} episode(s), {sum(1 for ep in episodes.values() if ep.get('watched'))} watched"
-
-    old_seasons = by_label(old_entry)
-    new_seasons = by_label(new_entry)
-    lines = []
-    differences = 0
-    for label in list(old_seasons) + [label for label in new_seasons if label not in old_seasons]:
-        name = f"Season {label}" if label.isdigit() else label
-        old_eps = by_number(old_seasons[label]) if label in old_seasons else None
-        new_eps = by_number(new_seasons[label]) if label in new_seasons else None
-        if new_eps is None:
-            lines.append(f"⚠ {name}: only in the index ({counts(old_eps)})")
-            differences += 1
-            continue
-        if old_eps is None:
-            lines.append(f"⚠ {name}: only on the site ({counts(new_eps)})")
-            differences += 1
-            continue
-
-        shared = [n for n in old_eps if n in new_eps]
-        problems = []
-        missing = [n for n in old_eps if n not in new_eps]
-        if missing:
-            problems.append(f"missing on the site: episode(s) {_episode_ranges(missing)}")
-        extra = [n for n in new_eps if n not in old_eps]
-        if extra:
-            problems.append(f"only on the site: episode(s) {_episode_ranges(extra)}")
-        renamed = [
-            n
-            for n in shared
-            if _episode_titles(old_eps[n])
-            and _episode_titles(new_eps[n])
-            and not _episode_titles(old_eps[n]) & _episode_titles(new_eps[n])
-        ]
-        if renamed:
-            problems.append(f"titles differ: episode(s) {_episode_ranges(renamed)}")
-        watched_on_index = [n for n in shared if old_eps[n].get("watched") and not new_eps[n].get("watched")]
-        if watched_on_index:
-            problems.append(
-                f"watched in the index, unwatched on the site: episode(s) {_episode_ranges(watched_on_index)}"
-            )
-        watched_on_site = [n for n in shared if new_eps[n].get("watched") and not old_eps[n].get("watched")]
-        if watched_on_site:
-            problems.append(
-                f"unwatched in the index, watched on the site: episode(s) {_episode_ranges(watched_on_site)}"
-            )
-
-        summary = f"{name}: index {counts(old_eps)}  |  site {counts(new_eps)}"
-        lines.append(("⚠ " if problems else "✓ ") + summary)
-        lines.extend(f"    {problem}" for problem in problems)
-        differences += len(problems)
-
-    for field, label in (("subscribed", "Sub"), ("watchlist", "WL")):
-        if field in old_entry or field in new_entry:
-            old_flag, new_flag = bool(old_entry.get(field)), bool(new_entry.get(field))
-            if old_flag != new_flag:
-                lines.append(f"⚠ {label}: index {'✓' if old_flag else '✗'}  |  site {'✓' if new_flag else '✗'}")
-                differences += 1
-    return lines, differences
-
-
-def _replacement_url_problem(url: str, row: dict, taken: dict) -> str | None:
-    """Return why *url* cannot replace the entry in *row*, or None if it can."""
-    slug = _extract_slug({"url": url})
-    if slug is None:
-        return f"Not a series URL: {url}"
-    if slug == _extract_slug(row["old_entry"]) or slug == _extract_slug({"url": row["v_url"] or ""}):
-        return "That is this entry's own URL"
-    if slug in taken:
-        return f'Already chosen as the replacement for "{taken[slug]}"'
-    return None
-
-
-def _ask_replacement_url(row: dict, taken: dict) -> str | None:
-    """Ask for the replacement's URL until one can be used; None on "0" or no input.
-
-    A typo -- or Enter, which meant cancel -- used to end the link and drop
-    back to the row's action prompt, so it had to be chosen and pasted again
-    from the start. Only a usable URL or "0" ends this now.
-    """
-    for _ in range(term.MAX_UNRECOGNIZED):
-        try:
-            url = input("  Paste the replacement's URL (0 = cancel): ").strip()
-        except EOFError:
-            print("  -> No input available; not replacing this entry.")
-            return None
-        if url == "0":
-            print("  → Cancelled.")
-            return None
-        problem = _replacement_url_problem(url, row, taken) if url else "No answer"
-        if problem is None:
-            return url
-        print(f"  ⚠ {problem} - paste the replacement's URL, or 0 to cancel.")
-    print(f"  → No usable URL after {term.MAX_UNRECOGNIZED} tries; not replacing this entry.")
-    return None
-
-
-def _choose_replacement(
-    row: dict, old_data: dict, new_dict: dict, scraper, taken: dict, url: str | None = None
-) -> dict | None:
-    """Compare a vanished row with its replacement and ask to replace it.
-
-    The replacement is *url* -- the new entry the row shows, for the "s"
-    action -- or, when that is None, a URL the user pastes, for the "l"
-    action. Its data comes from this run's scrape when the run read it, or
-    from a live scrape when it did not. The comparison with the index entry is
-    printed and every difference flagged; the user can open the link, fix
-    things on the site, and re-scrape it as often as needed. Nothing is
-    replaced without an explicit "y", exact match or not.
-
-    Args:
-        row: the table row being decided.
-        old_data: dict key -> index entry.
-        new_dict: dict key -> every series this run scraped.
-        scraper: optional scraper, needed for live scrapes.
-        taken: slug -> vanished title, for replacements already chosen in
-            this table, so one series cannot replace two entries.
-        url: the replacement to compare with; None asks for one.
-
-    Returns:
-        The replacement's entry as the site last showed it, or None if the
-        user cancelled or the replacement could not be read.
-    """
-    if url is None:
-        url = _ask_replacement_url(row, taken)
-        if url is None:
-            return None
-    else:
-        problem = _replacement_url_problem(url, row, taken)
-        if problem:
-            print(f"  ⚠ {problem}.")
-            return None
-    slug = _extract_slug({"url": url})
-
-    # Only a scrape result can stand for the site. A series the run failed to
-    # read, or only listed, is read live like one the run skipped.
-    site_entry = next((e for e in new_dict.values() if _is_scrape_result(e) and _extract_slug(e) == slug), None)
-    source = "this run's scrape"
-    if site_entry is None:
-        fetch_url = scraper.normalize_to_series_url(url) if scraper is not None else url
-        site_entry = _fetch_series_live(scraper, fetch_url)
-        source = "scraped just now"
-        if site_entry is None:
-            return None
-    already_indexed = next(
-        (key for key, entry in old_data.items() if key != row["key"] and _extract_slug(entry) == slug), None
-    )
-
-    unrecognized = 0
-    show_report = True
-    while True:
-        new_title = site_entry.get("title") or url
-        new_url = site_entry.get("url", site_entry.get("link", url))
-        if show_report:
-            print(f"\n  Replacement: {new_title}")
-            print(f"    {new_url}  ({source})")
-            if already_indexed:
-                print(f'    Already in the index as "{already_indexed}": replacing removes only the old entry,')
-                print("    and the scrape's own prompts update the existing one.")
-            lines, differences = _replacement_differences(row["old_entry"], site_entry)
-            print("  Index (old) vs. site (new):")
-            for line in lines or ["(no seasons on either side)"]:
-                print(f"    {line}")
-            if differences:
-                print(
-                    f"  ⚠ {differences} difference(s). If the site is wrong, fix it there "
-                    "(o opens the link), then r re-scrapes it."
-                )
-            else:
-                print("  ✓ The site matches the index.")
-            show_report = False
-
-        try:
-            choice = (
-                input(f'  Replace "{row["v_title"]}" with "{new_title}"? (y=replace o=open r=re-scrape n=cancel): ')
-                .strip()
-                .lower()
-            )
-        except EOFError:
-            print("  -> No input available; not replacing this entry.")
-            return None
-
-        if choice == "y":
-            return site_entry
-        if choice == "n":
-            print("  → Not replaced.")
-            return None
-        if choice == "o":
-            _open_urls_for_comparison("", new_url)
-            continue
-        if choice == "r":
-            fresh = _fetch_series_live(scraper, new_url)
-            if fresh is not None:
-                site_entry = fresh
-                source = "scraped just now"
-                show_report = True
-            continue
-
-        unrecognized += 1
-        if unrecognized >= _PROMPT_MAX_UNRECOGNIZED:
-            print(f"  → {unrecognized} unrecognized answers in a row; not replacing this entry.")
-            return None
-        print("  ⚠ Unknown choice. Use y/o/r/n.")
+        atomic_write_json(report_path, report)
+        print(f"  📄 The removed series are listed in {report_path}")
+        logger.info("Removed-series list saved with %d entries to %s", len(removed), report_path)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Failed to save the removed-series list: %s", exc)
 
 
 def _series_progress_line(entry: dict) -> str:
@@ -3200,513 +2055,6 @@ def _series_progress_line(entry: dict) -> str:
         wl = "✓" if entry.get("watchlist") else "✗"
         base += f" (Sub:{sub} WL:{wl})"
     return base
-
-
-def _status_diff_line(old_entry: dict, new_entry: dict) -> str | None:
-    """Return a compact status-difference string, or None if identical.
-
-    Empty/missing new entry returns None. Sites without sub/wl fields
-    (e.g. BS.to) only compare watched/total episode counts.
-    """
-    if not new_entry:
-        return None
-
-    def _counts(entry):
-        total = entry.get("total_episodes", 0)
-        watched = entry.get("watched_episodes", 0)
-        if not total and entry.get("seasons"):
-            total, watched = get_episode_counts(entry)
-        return total, watched
-
-    old_total, old_watched = _counts(old_entry)
-    new_total, new_watched = _counts(new_entry)
-
-    old_sub = old_entry.get("subscribed")
-    new_sub = new_entry.get("subscribed")
-    old_wl = old_entry.get("watchlist")
-    new_wl = new_entry.get("watchlist")
-
-    has_sub = old_sub is not None or new_sub is not None
-    has_wl = old_wl is not None or new_wl is not None
-
-    identical = (
-        old_watched == new_watched
-        and old_total == new_total
-        and (not has_sub or bool(old_sub) == bool(new_sub))
-        and (not has_wl or bool(old_wl) == bool(new_wl))
-    )
-    if identical:
-        return None
-
-    parts = []
-    if has_sub and bool(old_sub) != bool(new_sub):
-        parts.append(f"Sub {'✓' if old_sub else '✗'}→{'✓' if new_sub else '✗'}")
-    if has_wl and bool(old_wl) != bool(new_wl):
-        parts.append(f"WL {'✓' if old_wl else '✗'}→{'✓' if new_wl else '✗'}")
-    if old_watched != new_watched or old_total != new_total:
-        parts.append(f"W:{old_watched}/{old_total}→{new_watched}/{new_total}")
-
-    return "⚠ Status differs: " + "  ".join(parts)
-
-
-# How many unrecognized answers one row may absorb before the prompt stops
-# re-asking and keeps the entry. A short run of bad answers is a typo; an
-# endless one is an unattended feed -- a scripted test, a piped command --
-# whose re-prompts used to loop forever, and whose accumulating prompts and
-# warnings ate gigabytes of memory before anything failed.
-_PROMPT_MAX_UNRECOGNIZED = term.MAX_UNRECOGNIZED
-
-
-def _prompt_vanished_table(vanished_entries, new_dict, old_data, scraper=None, replacements=None):
-    """Show a side-by-side decision table for vanished vs. new series.
-
-    For each vanished entry the user can choose:
-      d = delete old entry
-      k = keep old entry
-      s = swap: replace the old entry with the new one the row shows, after
-          comparing the two (offered only when the row shows one)
-      l = link: replace the old entry with a series whose URL the user
-          pastes, after comparing the two
-      r = re-scrape the old URL to verify it live (updates candidate info)
-      o = open old + new URLs in browser to compare visually
-      oa = open this and all remaining rows' URLs in confirmed browser batches
-
-    Both replacing actions show the comparison first and replace only on an
-    explicit "y".
-
-    Args:
-        vanished_entries: list of (title, url) or (title, reason, url) tuples.
-        new_dict: dict title -> series data for every series this run scraped.
-            Only those whose URL the index does not hold yet are suggested as
-            counterparts; the rest can still be named with "l".
-        old_data: dict title -> series data for the current index.
-        scraper: optional scraper instance for live re-scraping of old URLs.
-        replacements: optional list that receives (old_data key, replacement
-            entry) for each confirmed replacement. Those keys are not in the
-            returned delete list; applying them is the caller's job.
-
-    Returns:
-        list of old_data keys confirmed for deletion.
-    """
-    matched = _match_vanished_to_new(vanished_entries, _rename_candidates(new_dict, old_data), old_data)
-    to_delete = []
-    if replacements is None:
-        replacements = []
-    # slug -> vanished title, so one series cannot be chosen to replace two.
-    taken = {}
-
-    print("\n  Compare each vanished series with its best matching new counterpart.")
-    print("  Actions:")
-    print("    d   delete this entry")
-    print("    k   keep this entry")
-    print("    s   swap: replace this entry with the new one shown in its row (compare first, then y/n)")
-    print("    l   link: replace this entry with a series whose URL you paste (compare first, then y/n)")
-    print("    r   re-scrape this entry's old URL to verify it's really gone")
-    print("    o   open this entry's old + new URLs in browser")
-    print("    oa  open this and all remaining entries' URLs in confirmed batches")
-    print()
-
-    # Compute column widths from actual content so every line aligns.
-    term_w = shutil.get_terminal_size().columns
-    max_content_w = max(35, term_w // 2 - 8)
-    left_items = []
-    right_items = []
-    for v_title, v_url, n_title, n_url, _reason in matched:
-        if v_title is None:
-            continue
-        left_entry = old_data.get(v_title, {})
-        right_entry = new_dict.get(n_title, {}) if n_title else {}
-        left_items.append(v_title)
-        left_items.append(v_url or "")
-        left_items.append(_series_progress_line(left_entry))
-        diff = _status_diff_line(left_entry, right_entry)
-        if diff:
-            left_items.append(diff)
-        right_items.append(n_title or "—")
-        right_items.append(n_url or "")
-        right_items.append(_series_progress_line(right_entry) if right_entry else "")
-    content_w = min(
-        max_content_w,
-        max(
-            max((len(t) for t in left_items), default=0),
-            max((len(t) for t in right_items), default=0),
-            len("Old (index)"),
-            len("New (site)"),
-        ),
-    )
-    sep = " │ "
-    match_w = len("episodes")
-    status_w = 12
-    indent = "  "
-    num_w = 3
-
-    def _trunc(text: str, width: int) -> str:
-        if len(text) <= width:
-            return text
-        return text[: width - 1] + "…"
-
-    def _cell(text: str, width: int) -> str:
-        return _trunc(text, width).ljust(width)
-
-    def _line(idx: str, left: str, right: str, match: str = "", status: str = "", rule: str = "") -> str:
-        if rule:
-            cells = sep.join(("─" * content_w, "─" * content_w, "─" * match_w, "─" * status_w))
-            return f"{indent}{rule}{'─' * (num_w + 1)}{cells}"
-        match_field = _cell(match, match_w)
-        status_field = _cell(status, status_w)
-        cells = sep.join((_cell(left, content_w), _cell(right, content_w), match_field, status_field))
-        return f"{indent}{idx:>{num_w}}  {cells}"
-
-    def _print_row(
-        i: int, v_title: str, v_url: str, old_entry: dict, n_title: str, n_url: str, new_entry: dict, reason: str
-    ) -> None:
-        right_title = n_title or "—"
-        status = _status_diff_line(old_entry, new_entry)
-        if not new_entry:
-            status_tag = "no match"
-        elif status:
-            status_tag = "differs ⚠"
-        else:
-            status_tag = "identical ✓"
-        print(_line(str(i), v_title, right_title, match=reason, status=status_tag))
-        print(_line("", v_url or "", n_url or ""))
-        print(_line("", _series_progress_line(old_entry), _series_progress_line(new_entry) if new_entry else ""))
-        if status:
-            print(_line("", status, ""))
-        print()
-
-    header = sep.join(
-        (
-            f"{'Old (index)':<{content_w}}",
-            f"{'New (site)':<{content_w}}",
-            f"{'Match':<{match_w}}",
-            f"{'Status':<{status_w}}",
-        )
-    )
-    print(f"{indent}  {'#':>{num_w}}  {header}")
-    print(_line("", "", "", rule="─"))
-
-    # Pre-render rows so indices are stable even after live re-scraping
-    rows = []
-    for v_title, v_url, n_title, n_url, reason in matched:
-        if v_title is None:
-            # Extra new series with no vanished counterpart — not actionable here
-            continue
-        old_entry = old_data.get(v_title, {})
-        new_entry = new_dict.get(n_title, {}) if n_title else {}
-        rows.append(
-            {
-                # The old_data key this row decides. v_title is display text
-                # and can change under a live re-scrape; the key cannot.
-                "key": v_title,
-                "v_title": v_title,
-                "v_url": v_url,
-                "old_entry": old_entry,
-                "n_title": n_title,
-                "n_url": n_url,
-                "new_entry": new_entry,
-                "reason": reason or "none",
-            }
-        )
-
-    for i, row in enumerate(rows, 1):
-        v_title = row["v_title"]
-        v_url = row["v_url"]
-        old_entry = row["old_entry"]
-        n_title = row["n_title"]
-        n_url = row["n_url"]
-        new_entry = row["new_entry"]
-        reason = row["reason"]
-
-        # Print current row
-        _print_row(i, v_title, v_url, old_entry, n_title, n_url, new_entry, reason)
-
-        unrecognized = 0
-        while True:
-            # "s" swaps to the new entry the row shows, so a row without one
-            # does not offer it.
-            swap = "s=swap-to-new " if n_url else ""
-            prompt = (
-                f'  [{i}/{len(rows)}] Action for "{v_title}"? '
-                f"(d=delete k=keep {swap}l=link-url r=rescrape o=open oa=open-all): "
-            )
-            try:
-                choice = input(prompt).strip().lower()
-            except EOFError:
-                # No one is there to answer -- a piped or redirected run. The
-                # loop below re-prompts on anything it does not recognise, so
-                # without this an unattended run spins forever on a closed
-                # stdin. Keeping every entry is the reversible answer.
-                print("  -> No input available; keeping remaining entries.")
-                return to_delete
-
-            if choice == "k":
-                print("  → Kept in index.")
-                break
-
-            if choice == "d":
-                # If the old entry had progress, warn the user.
-                total_eps = old_entry.get("total_episodes", 0)
-                watched_eps = old_entry.get("watched_episodes", 0)
-                if not total_eps and old_entry.get("seasons"):
-                    total_eps, watched_eps = get_episode_counts(old_entry)
-                if watched_eps and total_eps:
-                    print(f"\n  ⚠ This entry has watched progress: {watched_eps}/{total_eps} episodes.")
-                    print("    Make sure the new entry on the site reflects the same progress,")
-                    print("    otherwise the next scrape may report those episodes as unwatched.")
-                if term.confirm("  " + term.danger(f'Confirm delete "{v_title}"?') + term.dim(" (y/n): ")):
-                    to_delete.append(row["key"])
-                    print("  → Marked for deletion.")
-                else:
-                    print("  → Not deleted.")
-                break
-
-            if choice == "o":
-                _open_urls_for_comparison(v_url, n_url)
-                continue
-
-            if choice == "oa":
-                # Open this row and every remaining row's URLs, in confirmed
-                # batches (_open_rows_in_browser states the tab count and
-                # pauses every _BROWSER_TAB_BATCH tabs). Then fall through to
-                # the next row: each entry still gets its own d/k decision.
-                _open_rows_in_browser(rows[i - 1 :])
-                continue
-
-            if choice == "r":
-                _rescrape_row(row, scraper, old_data)
-
-                # Re-print the row, which the rescrape may have updated
-                v_title = row["v_title"]
-                v_url = row["v_url"]
-                old_entry = row["old_entry"]
-                n_title = row["n_title"]
-                n_url = row["n_url"]
-                new_entry = row["new_entry"]
-                print("\n  Updated row:")
-                _print_row(i, v_title, v_url, old_entry, n_title, n_url, new_entry, reason)
-                continue
-
-            if (choice == "s" and n_url) or choice == "l":
-                # "s" compares with the new entry the row shows; "l" asks for
-                # a URL. Either way nothing is replaced without a "y".
-                chosen = _choose_replacement(
-                    row, old_data, new_dict, scraper, taken, url=n_url if choice == "s" else None
-                )
-                if chosen is None:
-                    continue
-                taken[_extract_slug(chosen)] = v_title
-                replacements.append((row["key"], chosen))
-                print(f'  → Marked for replacement by "{chosen.get("title") or chosen.get("url")}".')
-                break
-
-            unrecognized += 1
-            if unrecognized >= _PROMPT_MAX_UNRECOGNIZED:
-                # An endless stream of unrecognized answers is a loop, not a
-                # typist: stop re-asking, keep the entry (the reversible
-                # answer), and move on to the next row.
-                print(f"  → {unrecognized} unrecognized answers in a row; keeping this entry.")
-                break
-            if choice == "s":
-                print("  ⚠ This row shows no new entry to swap to; use l to paste the replacement's URL.")
-            else:
-                print("  ⚠ Unknown choice. Use d/k/s/l/r/o/oa.")
-
-    return to_delete
-
-
-def show_vanished_series(old_data, all_discovered_slugs, scrape_scope, index_file=None, new_data=None, scraper=None):
-    """Detect indexed series not found in the current scrape.
-
-    Shows vanished series and prompts the user to delete each one.
-    If index_file is provided, confirmed deletions are removed from disk.
-
-    Args:
-        new_data: list/dict of this run's scraped series. A replacement the
-            user re-scraped at the prompt overwrites this run's older copy of
-            it here, in place, so the save that follows works from what the
-            site shows now.
-        scraper: optional scraper instance used to re-verify vanished and
-            candidate URLs before matching.
-
-    Returns:
-        list of vanished (title, reason) tuples that were kept
-    """
-    if scrape_scope not in ("all", "new_only", "watchlist", "subscribed", "both"):
-        return []
-
-    # The caller's own list, kept before verification can rebind new_data to
-    # a verified copy: re-scraped replacements are written back into this one.
-    run_data = new_data
-    vanished = []
-    corrupt_entries = []
-
-    for title, entry in old_data.items():
-        slug = _extract_slug_from_field(entry.get("link", ""))
-        if slug is None:
-            slug = _extract_slug_from_field(entry.get("url", ""))
-            if slug is not None:
-                logger.warning("Used URL fallback for slug extraction: %s", title)
-            else:
-                corrupt_entries.append(title)
-                continue
-
-        if slug in all_discovered_slugs:
-            continue
-
-        is_sub = entry.get("subscribed", False)
-        is_wl = entry.get("watchlist", False)
-        url = entry.get("url", entry.get("link", ""))
-
-        if scrape_scope in ("all", "new_only"):
-            vanished.append((title, "not found on s.to", url))
-        elif scrape_scope == "watchlist":
-            if is_wl:
-                vanished.append((title, "was on watchlist", url))
-        elif scrape_scope == "subscribed":
-            if is_sub:
-                vanished.append((title, "was subscribed", url))
-        elif scrape_scope == "both":
-            if is_sub and is_wl:
-                vanished.append(
-                    (
-                        title,
-                        "was subscribed + on watchlist — possibly deleted from s.to",
-                        url,
-                    )
-                )
-            elif is_sub:
-                vanished.append((title, "was subscribed", url))
-            elif is_wl:
-                vanished.append((title, "was on watchlist", url))
-
-    if corrupt_entries:
-        print(f"\n⚠ {len(corrupt_entries)} index entry(s) have corrupt/missing URL data:")
-        for t in corrupt_entries[:10]:
-            print(f"  • {t}")
-        if len(corrupt_entries) > 10:
-            print(f"  ... and {len(corrupt_entries) - 10} more")
-        print("  These entries were skipped during vanished-series detection.")
-        logger.warning(
-            "Corrupt URL data in %d index entries: %s",
-            len(corrupt_entries),
-            corrupt_entries[:5],
-        )
-
-    if vanished:
-        separator = "─" * 70
-        print(f"\n{separator}")
-        print(f"  [INFO] {len(vanished)} previously indexed series NOT found in current scrape:")
-        print(separator)
-
-        # Save mismatched entries to JSON for later review
-        _save_vanished_series_report(vanished, index_file)
-
-        # Only offer deletion for full catalog scopes
-        if scrape_scope in ("all", "new_only"):
-            # Optional live verification of vanished/rename URLs for accuracy
-            old_identities = {_series_identity(entry) for entry in old_data.values()}
-            if new_data is not None and scraper is not None:
-                candidate_entries = [
-                    s
-                    for s in (new_data if isinstance(new_data, list) else new_data.values())
-                    if s.get("title") and _series_identity(s) not in old_identities
-                ]
-                # A piped or redirected run answers no here: skipping the live
-                # re-verification costs accuracy, not data, and the decision
-                # table below keeps every entry on a closed stdin as well.
-                if candidate_entries and term.confirm(
-                    f"\n{len(vanished)} vanished series found; "
-                    f"{len(candidate_entries)} new series could be renames. "
-                    "Re-scrape all candidate URLs for verification? (y/n): "
-                ):
-                    # Guarded like _rescrape_rows: a failed sign-in or a
-                    # dropped connection here used to escape into the run's
-                    # catch-all and throw away the whole save that follows,
-                    # every approval with it. Verification only sharpens the
-                    # table; without it the run's own data still stands.
-                    try:
-                        _, verified_new_data = asyncio.run(
-                            scraper.verify_vanished_and_candidates(vanished, candidate_entries)
-                        )
-                    except Exception as exc:  # pylint: disable=broad-exception-caught
-                        logger.warning("Live verification of %d candidate(s) failed: %s", len(candidate_entries), exc)
-                        print(f"  ✗ Verification failed: {exc}")
-                        print("    Continuing with this run's own data; nothing is decided without you.")
-                    else:
-                        new_data = verified_new_data
-
-            # Show new series alongside so user can spot renames before deciding
-            new_dict = {}
-            if new_data is not None:
-                new_entries = [
-                    s for s in (new_data if isinstance(new_data, list) else new_data.values()) if _is_scrape_result(s)
-                ]
-                new_dict = _key_series(new_entries, _series_keyer(old_data.values(), new_entries))
-                candidates = _rename_candidates(new_dict, old_data)
-                if candidates:
-                    matched = _match_vanished_to_new(vanished, candidates, old_data)
-                    table_lines, extra_lines = _format_vanished_new_table(matched)
-                    for line in table_lines:
-                        print(line)
-                    for line in extra_lines:
-                        print(line)
-                    print(
-                        f"\n  Compare {len(vanished)} vanished series with "
-                        "their possible new counterparts above. "
-                        "Use the interactive prompts below to delete or replace old entries."
-                    )
-                else:
-                    for i, (title, reason, url) in enumerate(vanished, 1):
-                        print(f"  {i}. {title}  ({reason})")
-                        print(f"      old: {url}")
-                    print(separator)
-            else:
-                for i, (title, reason, url) in enumerate(vanished, 1):
-                    print(f"  {i}. {title}  ({reason})")
-                    print(f"      old: {url}")
-                print(separator)
-
-            replacements = []
-            to_delete = _prompt_vanished_table(vanished, new_dict, old_data, scraper=scraper, replacements=replacements)
-
-            if to_delete and index_file:
-                removed = remove_series_from_index(index_file, [old_data[key] for key in to_delete])
-                print(f"  ✓ Removed {removed} series from index.")
-            elif to_delete:
-                print(f"  ⚠ {len(to_delete)} series marked for deletion but no index_file provided.")
-            elif not replacements:
-                print("  ✓ No series removed — all vanished entries preserved.")
-
-            if replacements and index_file:
-                pairs = [(old_data[key], entry) for key, entry in replacements]
-                removed, added = replace_series_in_index(index_file, pairs)
-                _refresh_run_entries(run_data, [entry for _, entry in replacements])
-                already = f" ({removed - added} replacement(s) were already indexed)" if added < removed else ""
-                print(f"  ✓ Replaced {removed} series in index{already}.")
-            elif replacements:
-                print(f"  ⚠ {len(replacements)} series marked for replacement but no index_file provided.")
-
-            logger.info(
-                "Vanished series: %d not found in scope '%s', %d deleted, %d replaced by user",
-                len(vanished),
-                scrape_scope,
-                len(to_delete),
-                len(replacements),
-            )
-
-            delete_set = set(to_delete) | {key for key, _ in replacements}
-            return [(title, reason) for title, reason, _ in vanished if title not in delete_set]
-
-        # For account scopes (subscribed/watchlist/both), informational only
-        print("  These entries reflect account status changes, not site removals.")
-        logger.info(
-            "Vanished series notification: %d series not found in scrape scope '%s'",
-            len(vanished),
-            scrape_scope,
-        )
-
-    return [(title, reason) for title, reason, _ in vanished] if vanished else []
 
 
 def _find_title_renames(old_data, new_dict):
@@ -3741,137 +2089,273 @@ def _find_title_renames(old_data, new_dict):
     return sorted(renames, key=lambda pair: _report_order(pair[1]))
 
 
-def _prompt_title_renames(renames, old_data, new_dict):
-    """Ask about each rename and apply the answer to *old_data* and *new_dict*.
+def _gone_page_states(scraper, missing):
+    """Read the page of each series missing from the site's list once; return {key: (state, url)}.
 
-    "y" moves the index entry to its new title, so the diff and merge that
-    follow treat it as the series it is and its watch history carries over.
-    Anything else leaves the entry as it is and drops this scrape's copy, so
-    no second entry is created; the next scrape asks again.
-
-    Only these two local dicts change, and the renamed entry is a copy, so
-    discarding the save afterwards leaves the loaded index untouched.
-
-    Each pair is shown the way the vanished-series table shows a swap: old and
-    new side by side, then the season-by-season comparison of the two. Episode
-    titles that do not match there are the sign that the link now holds a
-    different show. It is not routed through that table, though: its actions
-    (re-scrape the old URL, link another series, swap in the site's data
-    wholesale) answer "where did this series go?", and a rename is still at
-    its link. That table also runs after the save, when the second copy would
-    already be written.
-
-    Returns the approved (old_title, new_title) pairs.
+    The list is one page and can come back short; a series page is the series
+    itself. state is "open" when the page is still served at its own link (the
+    series is on the site, just not in its list), "moved" when the link now
+    leads to another series (url is where), "gone" when the site says the
+    series does not exist or sends the link to a page that is no series, and
+    "unknown" when the check could not tell -- a timeout, a 5xx, a failed
+    sign-in. Without a scraper nothing can be read, and the list decides.
     """
-    if not renames:
-        return []
-    print(f"\n[RENAMED ON THE SITE] {len(renames)} series changed title but kept their link")
-    print("   (manual confirmation required)")
-    approved = []
-    for position, (old_key, new_key) in enumerate(renames, 1):
-        old_entry = old_data[old_key]
-        new_entry = new_dict[new_key]
-        old_title = old_entry.get("title", old_key)
-        new_title = new_entry.get("title", new_key)
-        old_progress = _series_progress_line(old_entry)
-        width = max(len("Old (index)"), len(old_title), len(old_progress))
-        print(f"\n  [{position}/{len(renames)}] same link: {new_entry.get('url') or new_entry.get('link', '')}")
-        print(f"        {'Old (index)':<{width}} │ New (site)")
-        print(f"        {old_title:<{width}} │ {new_title}")
-        print(f"        {old_progress:<{width}} │ {_series_progress_line(new_entry)}")
-        lines, differences = _replacement_differences(old_entry, new_entry)
-        print("      Index (old) vs. site (new):")
-        for line in lines or ["(no seasons on either side)"]:
-            print(f"        {line}")
-        print(f"      ⚠ {differences} difference(s)" if differences else "      ✓ identical")
-        if not term.confirm("  Rename the index entry? (y/n): "):
-            del new_dict[new_key]
-            print(f"  -> Kept as '{old_title}' and left out of this save (asked again next scrape)")
-            continue
-        renamed = dict(old_entry)
-        renamed["title"] = new_title
-        renamed["alt_titles"] = list(dict.fromkeys([*old_entry.get("alt_titles", []), old_title]))
-        # Rebuilt in order, so the entry keeps its place in the saved file.
-        items = [(new_key, renamed) if key == old_key else (key, entry) for key, entry in old_data.items()]
-        old_data.clear()
-        old_data.update(items)
-        approved.append((old_title, new_title))
-        logger.info("Series renamed on the site: '%s' -> '%s'", old_title, new_title)
-    return approved
-
-
-def replace_critical_series(old_entries, new_data, index_file):
-    """Offer each re-read critical series in place of its index entry; apply the yeses in one write.
-
-    The integrity check's rescrape option ("Delete index & rescrape") used to
-    delete the critical series first and rescrape them after. A rescrape that
-    failed, or an n at the new-series prompt that followed, then left the
-    series gone with its whole watch history -- and these are the series
-    flagged because the site lost episodes, where the index is the only
-    record left. Nothing is deleted up front now. Each series that came back
-    is shown beside its index entry, the way the vanished table shows a swap,
-    and only a y replaces it; a series that did not come back, a n, end of
-    input or a run of unusable answers all keep the entry exactly as it is.
-
-    *old_entries* are the index entries the dialog chose; *new_data* is what
-    the rescrape read. Returns (replaced, kept).
-    """
-    fresh_by_slug = {}
-    for entry in new_data or []:
-        slug = _extract_slug(entry) if _is_scrape_result(entry) else None
-        if slug is not None:
-            fresh_by_slug[slug] = entry
-    manager = IndexManager(index_file)
-    if manager.unreadable:
-        print("  ✗ The index could not be read, so no critical series was replaced.")
-        return 0, len(old_entries)
-    # The entries as the index holds them now: this run's merge saved its
-    # approved changes to them before the rescrape started.
-    current = {_series_identity(entry): entry for entry in manager.series_index.values()}
-
-    pairs = []
-    print(f"\n[CRITICAL SERIES RESCRAPED] {len(old_entries)} series")
-    print("   (manual confirmation required)")
-    for position, old in enumerate(old_entries, 1):
-        indexed: dict = current.get(_series_identity(old)) or old
-        title = str(indexed.get("title") or "?")
-        fresh = fresh_by_slug.get(_extract_slug(indexed))
-        print(f"\n  [{position}/{len(old_entries)}] {title}")
-        if fresh is None:
-            print("  ✗ It could not be read again -- kept in the index as it is.")
-            continue
-        old_progress = _series_progress_line(indexed)
-        width = max(len("Old (index)"), len(title), len(old_progress))
-        print(f"        {'Old (index)':<{width}} │ New (site)")
-        print(f"        {title:<{width}} │ {fresh.get('title', title)}")
-        print(f"        {old_progress:<{width}} │ {_series_progress_line(fresh)}")
-        lines, differences = _replacement_differences(indexed, fresh)
-        print("      Index (old) vs. site (new):")
-        for line in lines or ["(no seasons on either side)"]:
-            print(f"        {line}")
-        print(f"      ⚠ {differences} difference(s)" if differences else "      ✓ identical")
-        if term.confirm(
-            "  " + term.danger("Replace the index entry with what the site shows now?") + term.dim(" (y/n): ")
-        ):
-            pairs.append((indexed, fresh))
+    if not missing:
+        return {}
+    if scraper is None:
+        return dict.fromkeys(missing, ("gone", None))
+    urls = {key: entry.get("url") or entry.get("link", "") for key, entry in missing.items()}
+    print(f"\n→ {len(missing)} indexed series are not in the site's list; checking their pages...")
+    try:
+        # asyncio.run: the save is only reached from the synchronous CLI path
+        # (main._run_scrape_and_save), so no event loop is running here.
+        pages = asyncio.run(scraper.check_series_pages(sorted({url for url in urls.values() if url})))
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("Checking %d series page(s) failed: %s", len(urls), exc)
+        print(f"  ✗ The pages could not be checked: {exc}")
+        pages = {}
+    states = {}
+    for key, url in urls.items():
+        info = pages.get(url) or {}
+        if info.get("reachable"):
+            landed = _extract_slug({"url": info.get("final_url") or url})
+            if landed == _extract_slug({"url": url}):
+                states[key] = ("open", url)
+            elif landed:
+                states[key] = ("moved", info["final_url"])
+            else:
+                states[key] = ("gone", None)
+        elif info.get("gone"):
+            states[key] = ("gone", None)
         else:
-            print("  -> Kept in the index as it is.")
-
-    replaced = replace_series_in_index(index_file, pairs)[1] if pairs else 0
-    if replaced:
-        print(f"\n  ✓ Replaced {replaced} critical series with what the site shows now.")
-    else:
-        print("\n  ✓ No series replaced -- the index is unchanged.")
-    return replaced, len(old_entries) - replaced
+            states[key] = ("unknown", None)
+    return states
 
 
-def confirm_and_save_changes(new_data, description, index_manager, active_site_url=None):
-    """Show changes, ask for separate watched/unwatched confirmation, merge, and save.
+def _probable_successors(gone, added, moved):
+    """Return {gone key: added key} for each gone series that seems to live on as a new one.
+
+    Only a hint on the site-changes screen; nothing is carried over. A link
+    that now redirects to one of the new series names it outright. Otherwise a
+    new series qualifies on its title (a score of at least 0.75) or on its
+    episodes -- nearly all of the gone entry's distinctive episode titles --
+    and episode evidence outranks a title-only match, since a similar name is
+    common and the same episode list is not. Each new series is named for at
+    most one gone entry.
+    """
+    added_by_slug = {_extract_slug(entry): key for key, entry in added.items()}
+    successors = {}
+    for key, url in moved.items():
+        target = added_by_slug.get(_extract_slug({"url": url}))
+        if target is not None and target not in successors.values():
+            successors[key] = target
+    for key, entry in gone.items():
+        if key in successors:
+            continue
+        taken = set(successors.values())
+        best, best_rank = None, None
+        for new_key, new_entry in added.items():
+            if new_key in taken:
+                continue
+            score = _score_match(
+                entry.get("title", key),
+                entry.get("url") or entry.get("link", ""),
+                new_entry.get("title", new_key),
+                new_entry.get("url") or new_entry.get("link", ""),
+            )
+            by_episodes = _episode_overlap(entry, new_entry) >= _EPISODE_EVIDENCE_FLOOR
+            if score < 0.75 and not by_episodes:
+                continue
+            rank = (by_episodes, score)
+            if best_rank is None or rank > best_rank:
+                best, best_rank = new_key, rank
+        if best is not None:
+            successors[key] = best
+    return successors
+
+
+def _apply_site_changes(index_manager, old_data, new_dict, added, gone, renames):
+    """Write the site-changes screen's y in one save; False if nothing was saved."""
+    now = datetime.now().isoformat()
+    gone_ids = {id(entry) for entry in gone.values()}
+    renamed = {id(old_data[old_key]): new_dict[new_key] for old_key, new_key in renames}
+    entries = []
+    for entry in index_manager.series_index.values():
+        if id(entry) in gone_ids:
+            continue
+        site_entry = renamed.get(id(entry))
+        if site_entry is not None:
+            old_title = entry.get("title")
+            alt_titles = [title for title in (*entry.get("alt_titles", []), old_title) if title]
+            entry = dict(entry, title=site_entry.get("title", old_title), alt_titles=list(dict.fromkeys(alt_titles)))
+        entries.append(entry)
+    entries.extend(_new_index_entry(entry, now) for entry in added.values())
+    previous = index_manager.series_index
+    index_manager.series_index = _key_series(entries)
+    if index_manager.save_index():
+        return True
+    index_manager.series_index = previous
+    return False
+
+
+def _review_site_changes(index_manager, new_entries, catalogue_slugs=None, scraper=None):
+    """Show what the site added, dropped and renamed; one y applies all of it.
+
+    The site is the record and the index mirrors it. Every save comes through
+    here first, and one screen lists:
+
+      + series this run read that the index does not hold yet -- added as the
+        site shows them: episodes, watched state, Sub/WL;
+      - with *catalogue_slugs*, the site's full list from a run that fetched
+        it: indexed series that list no longer names -- removed;
+      ~ series the site renamed at the same link -- the title follows the
+        site and the watch history stays, since it is the same entry.
+
+    A series missing from the list is read once at its own page first
+    (_gone_page_states). One that still opens is kept and named in a note, as
+    is one whose page could not be checked; one whose link now leads to
+    another series is listed as gone, "moved to" it. A gone series that looks
+    like one of the new ones gets a "probably now" hint -- a hint only,
+    nothing is carried over.
+
+    One answer covers the screen. y writes it in one save. n, end of input or
+    a run of unusable answers leave the index exactly as it was, and the next
+    scrape shows the same screen again -- the answer for a run that read the
+    site while it was having problems.
+
+    Returns (settled, outcome). settled holds the ids of the *new_entries*
+    decided here, for the caller to drop before the diff: on y the new series
+    (saved as scraped), otherwise the new series and the renamed copies (not
+    taken over, so not merged either), and always a new series whose Sub/WL
+    state could not be read (left out until a scrape reads it). On y a
+    renamed copy stays, to be diffed against its entry under the new title.
+    outcome is "none" (nothing to decide), "applied", "declined", or
+    "unsaved" when the write was refused -- the file on disk was not what
+    this session loaded, and the user kept it.
+    """
+    old_entries = list(index_manager.series_index.values())
+    key_of = _series_keyer(old_entries, new_entries)
+    old_data = _key_series(old_entries, key_of)
+    new_dict = _key_series(new_entries, key_of)
+
+    renames = _find_title_renames(old_data, new_dict)
+    renamed_keys = {new_key for _, new_key in renames}
+    added = {key: entry for key, entry in new_dict.items() if key not in old_data and key not in renamed_keys}
+    # A new series whose Sub/WL buttons the page did not show was read only in
+    # part: None is no answer from the site. The merge has always left such a
+    # series out for the next scrape to read again, and so does this screen.
+    unread = sorted(
+        (key for key, entry in added.items() if any(entry.get(f, False) is None for f in ("subscribed", "watchlist"))),
+        key=_report_order,
+    )
+    held_back = {id(added.pop(key)) for key in unread}
+
+    missing = {}
+    if catalogue_slugs is not None:
+        for key, entry in old_data.items():
+            slug = _extract_slug(entry)
+            if slug and slug not in catalogue_slugs:
+                missing[key] = entry
+    states = _gone_page_states(scraper, missing)
+    gone = {key: entry for key, entry in missing.items() if states[key][0] in ("gone", "moved")}
+    moved = {key: states[key][1] for key in gone if states[key][0] == "moved"}
+    kept = sorted((key for key in missing if states[key][0] == "open"), key=_report_order)
+    unchecked = sorted((key for key in missing if states[key][0] == "unknown"), key=_report_order)
+
+    def url_of(entry):
+        return entry.get("url") or entry.get("link", "")
+
+    if kept:
+        print(f"\n  ℹ {len(kept)} series not in the site's list, but their page still opens -- kept in the index:")
+        for key in kept:
+            print(f"    • {key}  {url_of(missing[key])}")
+    if unchecked:
+        print(
+            f"\n  ⚠ {len(unchecked)} series not in the site's list whose page could not be checked "
+            "-- kept, checked again next scrape:"
+        )
+        for key in unchecked:
+            print(f"    • {key}  {url_of(missing[key])}")
+    if unread:
+        print(
+            f"\n  ⚠ {len(unread)} new series whose subscribe/watchlist state could not be read "
+            "-- left out, read again next scrape:"
+        )
+        for key in unread:
+            print(f"    • {key}  {url_of(new_dict[key])}")
+
+    if not (added or gone or renames):
+        if catalogue_slugs is not None and not (unchecked or unread):
+            print("\n✓ Index and site are in sync: no new series, none gone.")
+        return held_back, "none"
+
+    rule = "─" * 70
+    counts = [f"{len(added)} new"] if added else []
+    counts += [f"{len(gone)} gone"] if gone else []
+    counts += [f"{len(renames)} renamed"] if renames else []
+    print(f"\n{rule}\n  Changes on the site: {', '.join(counts)}\n{rule}")
+    width = min(60, max(len(str(key)) for key in [*added, *gone, *(old for old, _ in renames)]))
+    if added:
+        print("\n  + New on the site (added to the index):")
+        for key in sorted(added, key=_report_order):
+            print(f"    + {key:<{width}}  {_series_progress_line(added[key])}")
+    if gone:
+        successors = _probable_successors(gone, added, moved)
+        print("\n  − Gone from the site (removed from the index):")
+        for key in sorted(gone, key=_report_order):
+            print(f"    − {key:<{width}}  {_series_progress_line(gone[key])}")
+            print(f"        {url_of(gone[key])}")
+            label = "moved to" if key in moved else "probably now"
+            if key in successors:
+                successor = successors[key]
+                print(f"        {label}: {successor}  {_series_progress_line(added[successor])}")
+            elif key in moved:
+                print(f"        {label}: {moved[key]}")
+    if renames:
+        print("\n  ~ Renamed on the site, same link (title updated, watch history kept):")
+        for old_key, new_key in renames:
+            print(f"    ~ {old_key} → {new_dict[new_key].get('title', new_key)}")
+    print(f"\n{rule}")
+    print("  y = the index takes all of this over · n = nothing changes, shown again next scrape")
+
+    declined = {id(entry) for entry in added.values()} | {id(new_dict[key]) for key in renamed_keys} | held_back
+    if not term.confirm("Apply to the index? (y/n): "):
+        print("  → Nothing changed; the next scrape shows this again.")
+        logger.info("Site changes declined: %s", ", ".join(counts))
+        return declined, "declined"
+    if not _apply_site_changes(index_manager, old_data, new_dict, added, gone, renames):
+        return declined, "unsaved"
+    print(f"  ✓ Index updated: {', '.join(counts)}.")
+    logger.info(
+        "Site changes applied: added %s, removed %s, renamed %s",
+        sorted(added, key=_report_order)[:10],
+        sorted(gone, key=_report_order)[:10],
+        renames[:10],
+    )
+    if gone:
+        _save_vanished_series_report(
+            [(entry.get("title", key), url_of(entry), _series_progress_line(entry)) for key, entry in gone.items()],
+            index_manager.index_file,
+        )
+    return {id(entry) for entry in added.values()} | held_back, "applied"
+
+
+def confirm_and_save_changes(new_data, description, index_manager, *, catalogue_slugs=None, scraper=None):
+    """Settle what the site added, dropped and renamed, then confirm the rest by category, merge and save.
+
+    The first step is the site-changes screen (_review_site_changes): new
+    series, series gone from the site and same-link renames, on one y/n. What
+    is left -- episodes, watched state, Sub/WL, titles of series the index
+    already holds -- is diffed and confirmed category by category.
+
+    Args:
+        catalogue_slugs: the slugs of the site's full series list, when this
+            run fetched it. Only then can a series be found gone from the site.
+        scraper: this run's scraper, to read a gone series' own page once.
 
     Returns:
-        True: Changes saved
-        False: Merge cancelled or no changes
-        dict: Special handling for critical integrity issues needing rescrape
+        True when the changes were saved or there were none, False when they
+        were declined or could not be saved.
     """
     new_entries = list(new_data if isinstance(new_data, list) else dict(new_data).values())
     skipped_errors = [s for s in new_entries if isinstance(s, dict) and s.get("_error")]
@@ -3880,14 +2364,6 @@ def confirm_and_save_changes(new_data, description, index_manager, active_site_u
     # a series with no episodes. See _is_scrape_result.
     skipped_stubs = [s for s in new_entries if isinstance(s, dict) and not s.get("_error") and not _is_scrape_result(s)]
     new_entries = [s for s in new_entries if _is_scrape_result(s)]
-
-    # One keyer over both sides: a series the scrape brings in under a title
-    # the index already uses gets its slug in the key on both sides, so it is
-    # diffed and merged as its own series instead of over the other one.
-    old_entries = list(index_manager.series_index.values())
-    key_of = _series_keyer(old_entries, new_entries)
-    old_data = _key_series(old_entries, key_of)
-    new_dict = _key_series(new_entries, key_of)
 
     if skipped_errors:
         print(f"\n⚠ Skipping {len(skipped_errors)} failed/error series from save.")
@@ -3900,9 +2376,25 @@ def confirm_and_save_changes(new_data, description, index_manager, active_site_u
             [s.get("title") for s in skipped_stubs][:10],
         )
 
-    # Settled before the diff: a renamed series not matched to its entry here
-    # is diffed as a new series and saved as a second copy of the same link.
-    renamed = _prompt_title_renames(_find_title_renames(old_data, new_dict), old_data, new_dict)
+    # Settled before the diff, so only series the index already holds are
+    # left to it: a renamed series not matched to its entry here would be
+    # diffed as a new series and saved as a second copy of the same link.
+    settled, outcome = _review_site_changes(index_manager, new_entries, catalogue_slugs, scraper)
+    if outcome == "unsaved":
+        # The file on disk was not what this session loaded and the user kept
+        # it; the merge below would only ask the same question again.
+        return False
+    new_entries = [entry for entry in new_entries if id(entry) not in settled]
+    if not new_entries:
+        return outcome != "declined"
+
+    # One keyer over both sides: a series the scrape brings in under a title
+    # the index already uses gets its slug in the key on both sides, so it is
+    # diffed and merged as its own series instead of over the other one.
+    old_entries = list(index_manager.series_index.values())
+    key_of = _series_keyer(old_entries, new_entries)
+    old_data = _key_series(old_entries, key_of)
+    new_dict = _key_series(new_entries, key_of)
 
     changes = detect_changes(old_data, new_dict)
     logger.info("Detected changes: %s", {k: len(v) for k, v in changes.items()})
@@ -3933,31 +2425,6 @@ def confirm_and_save_changes(new_data, description, index_manager, active_site_u
         changes["removed_episodes"] = []
     if not allowed["season_remove"]:
         changes["removed_seasons"] = []
-
-    # Check for episode count mismatches before merging
-    pending_rescrape = None
-    mismatches = _detect_episode_count_mismatches(old_data, new_dict)
-    if mismatches:
-        proceed, rescrape_data = _prompt_episode_mismatches(mismatches, old_data, active_site_url=active_site_url)
-        if rescrape_data:
-            # Held, not returned. Returning here used to skip the merge
-            # entirely, so every approval the user had just given for every
-            # *other* series in the run was discarded with it -- the run that
-            # found this lost an approved 7->12 watch change and re-prompted
-            # for it on the next two scrapes. The rescrape concerns one
-            # series; the rest of the run still has to be saved, so this is
-            # handed back at the end instead, after the merge.
-            pending_rescrape = {
-                "rescrape": True,
-                "urls": rescrape_data["urls"],
-                "titles": rescrape_data["titles"],
-                # The entries themselves, for replace_critical_series: a title
-                # alone would also match any other series sharing it.
-                "series": list(rescrape_data["series"].values()),
-            }
-        elif not proceed:
-            print("✗ Merge cancelled due to episode count mismatches.")
-            return False
 
     # Episode-0 housekeeping gets its own yes before the merge applies it. It
     # used to be shown only when nothing else had changed and applied without
@@ -3990,7 +2457,6 @@ def confirm_and_save_changes(new_data, description, index_manager, active_site_u
         main_changes += len(changes["watchlist_added"])
     if allowed["watchlist_remove"]:
         main_changes += len(changes["watchlist_removed"])
-    main_changes += len(renamed)
     if main_changes == 0:
         if has_housekeeping:
             # The episode-0 changes were the only thing left, and they have
@@ -3998,13 +2464,14 @@ def confirm_and_save_changes(new_data, description, index_manager, active_site_u
             if not allowed["ignore_episode_0"]:
                 print("✗ Changes discarded.")
                 return False
-            if not _save_merged(index_manager, merged):
-                return False
-            return pending_rescrape or True
+            return _save_merged(index_manager, merged)
 
-        print(f"\n✓ {description} already up to date.")
-        logger.info("No changes to save for %s.", description)
-        return pending_rescrape or True
+        if outcome == "none":
+            print(f"\n✓ {description} already up to date.")
+        logger.info("No further changes to save for %s.", description)
+        # A declined site-changes screen saved nothing, so the run does not
+        # report itself as saved.
+        return outcome != "declined"
 
     show_changes(
         changes,
@@ -4016,21 +2483,13 @@ def confirm_and_save_changes(new_data, description, index_manager, active_site_u
         include_watchlist_remove=False,
         new_data=new_dict,
     )
-    if renamed:
-        print(f"\n[RENAMED] ({len(renamed)})")
-        for old_title, new_title in renamed:
-            print(f"  ~ '{old_title}' → '{new_title}'")
 
     if not term.confirm("\nSave these changes? (y/n): "):
         print("✗ Changes discarded. Nothing saved.")
         logger.info("User discarded changes. Nothing saved.")
         return False
 
-    if not _save_merged(index_manager, merged):
-        # The file on disk was not what this session loaded, and the user
-        # chose to keep it: the rescrape is cancelled with the rest.
-        return False
-    return pending_rescrape or True
+    return _save_merged(index_manager, merged)
 
 
 def _save_merged(index_manager, merged):

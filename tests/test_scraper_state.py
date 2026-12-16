@@ -456,9 +456,7 @@ class TestStoppingAfterTheIgnoredSeasonsIsAPause:
         scraper._get_all_series = catalogue
         scraper._confirm_catalogue_size = lambda _series: True
         scraper._check_ignored_vs_catalog = lambda *_args, **_kwargs: None
-        scraper._check_index_vs_catalog = lambda *_args, **_kwargs: None
         scraper.load_existing_slugs = lambda: set()
-        scraper._filter_new_entries = lambda new, _all: (list(new), set())
         scraper._get_ignored_seasons = lambda: {(ignored_slug, "1")}
         scraper._scrape_list = nothing
         scraper._ignored_seasons_continue = lambda: False

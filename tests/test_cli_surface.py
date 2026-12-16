@@ -353,58 +353,25 @@ class _RecordingScraper:
 class TestNestedRunsLeaveTheCheckpointAlone:
     """A rescrape started from inside a run used to own the checkpoint file too.
 
-    The integrity dialog's rescrape and the unsubscribed-anime rescrape run as
-    url_list scrapes inside _run_scrape_and_save. They checkpointed as "batch"
-    runs and main.py cleared the file afterwards, so a paused run's checkpoint
-    vanished while the outer call went on to report it preserved.
+    The Sub/WL rescrape after a save runs as a url_list scrape inside
+    _run_scrape_and_save. It checkpointed as a "batch" run and main.py cleared
+    the file afterwards, so a paused run's checkpoint vanished while the outer
+    call went on to report it preserved.
     """
 
     @pytest.fixture(autouse=True)
     def _fakes(self, monkeypatch):
         _RecordingScraper.made = []
         index = type("Index", (), {"series_index": {}, "load_index": lambda self: None})()
-        rescrape = {"rescrape": True, "urls": ["https://x.test/v"], "titles": ["V"], "series": [series("V")]}
-        answers = [rescrape]
-        self.replaced = []
         for name, value in (
             ("SToScraper", _RecordingScraper),
             ("ACTIVE_SITE_URL", "https://x.test"),
             ("IndexManager", lambda *_a, **_k: index),
-            ("confirm_and_save_changes", lambda *_a, **_k: answers.pop(0) if answers else True),
-            ("replace_critical_series", lambda *args: self.replaced.append(args) or (0, 0)),
+            ("confirm_and_save_changes", lambda *_a, **_k: True),
             ("print_completed_series_alerts", lambda *_a, **_k: None),
             ("_notify_vanished_at_startup", lambda *_a, **_k: None),
         ):
             monkeypatch.setattr(main, name, value)
-
-    def test_the_integrity_rescrape_keeps_no_checkpoint(self):
-        with captured_output():
-            main._run_scrape_and_save(run_kwargs={"url_list": ["u"]}, description="d", success_msg="s", no_data_msg="n")
-        nested = _RecordingScraper.made[1]
-        assert nested.kwargs["checkpoint"] is False
-
-    def test_what_the_integrity_rescrape_reads_is_offered_as_a_replacement(self, monkeypatch):
-        """The critical series used to be deleted before the rescrape even ran."""
-
-        class Rereads(_RecordingScraper):
-            def run(self, **kwargs):
-                super().run(**kwargs)
-                if len(type(self).made) == 2:
-                    self.series_data = [series("V")]
-
-        monkeypatch.setattr(main, "SToScraper", Rereads)
-        with captured_output():
-            main._run_scrape_and_save(run_kwargs={"url_list": ["u"]}, description="d", success_msg="s", no_data_msg="n")
-        assert len(self.replaced) == 1
-        entries, fresh, _path = self.replaced[0]
-        assert [entry["title"] for entry in entries] == ["V"]
-        assert [entry["title"] for entry in fresh] == ["V"]
-
-    def test_an_integrity_rescrape_that_reads_nothing_replaces_nothing(self):
-        with captured_output() as out:
-            main._run_scrape_and_save(run_kwargs={"url_list": ["u"]}, description="d", success_msg="s", no_data_msg="n")
-        assert self.replaced == []
-        assert "stay in the index unchanged" in out.getvalue()
 
     def test_a_run_of_nothing_but_failures_is_not_saved_as_a_success(self, monkeypatch):
         """S.to gated on the raw list, so a run whose every series failed still saved and said so."""

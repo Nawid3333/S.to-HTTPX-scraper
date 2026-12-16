@@ -15,7 +15,10 @@ Uses **httpx** (no browser needed) with a multi-session architecture for fast, p
 - **Checkpoint & resume** — automatically saves progress every 50 series; resume after interruptions (Ctrl+C safe)
 - **Subscription & watchlist tracking** — scrape series from your s.to account subscriptions/watchlist and track status per series
 - **New series detection** — detects newly added series on your account and lists them before scraping
-- **Vanished series detection** — alerts when series disappear from your account
+- **Site changes on one screen** — after a full or new-only scrape, the series the site added, the ones it no longer
+  lists and the ones it renamed at the same link are shown together and applied with one `y`; `n` leaves the index
+  unchanged and the next scrape shows them again. A series missing from the site's list has its own page checked
+  first, and one whose page still opens is kept. What was removed is listed in `data/vanished_series_report.json`
 - **Bilingual episode titles** — stores both German and English titles per episode
 - **Alternative titles** — extracts alternative titles from series pages
 - **Series descriptions** — persists description text for each series
@@ -33,7 +36,7 @@ Uses **httpx** (no browser needed) with a multi-session architecture for fast, p
 - **Smart genre picker** — used by option 7 and 8: type a few characters to filter the genre list,
   press Tab to cycle matches, Enter to confirm, or type `0`/`back` to return. No scroll menu, no external
   prompt toolkit required
-- **Data integrity checks** — detects episode count drops, season removals, watched-status corruption, and title changes before merging; offers to delete & rescrape critical series
+- **Change review** — new episodes, watched-status changes and removed episodes or seasons are listed by category and saved only after your `y`
 - **Atomic file writes** — all JSON writes use temp file + replace to prevent corruption
 - **Disk space check** — warns before scraping if free space is below 100 MB
 - **Rotating log files** — 10 MB per file, 5 backups
