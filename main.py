@@ -1290,6 +1290,9 @@ def _run_scrape_and_save(
     pre_index = IndexManager(SERIES_INDEX_FILE) if pre_save_hook else None
     t_start = time.perf_counter()
     scraper = None
+    # True once the scrape is over and its save has begun: a Ctrl+C from then
+    # on stops the save, and must not start it again as a partial save.
+    saving = False
     try:
         scraper = SToScraper()
         # Use the host selected once at startup; never re-probe during a run.
@@ -1320,6 +1323,7 @@ def _run_scrape_and_save(
                 pre_save_hook(scraper, pre_index)
 
             index_manager = IndexManager(SERIES_INDEX_FILE)
+            saving = True
             result = confirm_and_save_changes(
                 scraper.series_data,
                 description,
@@ -1379,13 +1383,22 @@ def _run_scrape_and_save(
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
     except (KeyboardInterrupt, SystemExit):
+        if saving:
+            # The scrape had finished; Ctrl+C came during its save -- at a
+            # prompt or during the second read. The index keeps what was
+            # saved before, and the finished scrape stays in its checkpoint.
+            print("\n⚠ Save interrupted by Ctrl+C -- nothing more is saved.")
+            if scraper is not None and scraper.checkpointing:
+                print("→ The scrape is kept in its checkpoint; resume it to come back to the save.")
+            logger.info("%s: save interrupted by Ctrl+C", description)
+            return scraper
         print("\n⚠ Scraping interrupted by Ctrl+C")
         if scraper is not None and scraper.series_data:
             index_manager = IndexManager(SERIES_INDEX_FILE)
             # A partial save: new series and renames still go through the
             # site-changes screen, but without the site's list nothing is
             # judged gone from a run that was cut short.
-            if confirm_and_save_changes(scraper.series_data, description, index_manager):
+            if confirm_and_save_changes(scraper.series_data, description, index_manager, scraper=scraper):
                 print(f"\n✓ Partial data saved ({len(scraper.series_data)} series)")
                 logger.info("%s interrupted — partial data saved", description)
         if scraper is not None and scraper.failed_links:

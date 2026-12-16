@@ -262,7 +262,7 @@ class TestWorkerCrashKeepsScrapedWork(QuietCase):
         real = scraper._scrape_one_series
         done = {"n": 0}
 
-        async def explode(client, info):
+        async def explode(client, info, **_kwargs):
             done["n"] += 1
             if done["n"] > 4:
                 raise ScrapingPausedError("simulated escape")
