@@ -99,6 +99,7 @@ _file_handler.setFormatter(term.PlainFormatter(_LOG_FORMAT))
 
 _console_handler = logging.StreamHandler(sys.stdout)
 _console_handler.setFormatter(term.ColorFormatter(_LOG_FORMAT))
+_console_handler.addFilter(term.for_console)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1271,13 +1272,27 @@ def _suggest_something_to_watch(idx_mgr: _IndexLike | None = None):
     print("\n  Copy a link and open it in your browser to check it out.")
 
 
+def _print_resume_hint(scraper, saved_text):
+    """After a run that was cut short: `saved_text`, or what a resume starts from instead."""
+    if scraper is None:
+        return
+    if scraper.resumable:
+        print(saved_text)
+    elif scraper.earlier_checkpoint:
+        print("→ The last save failed, but an earlier checkpoint is there; a resume repeats what came after it.")
+    elif scraper.checkpointing and scraper.finished_links:
+        print("⚠ What was scraped so far could not be saved; see the error above.")
+
+
 def _print_paused(scraper):
     """Say that a run was paused, and whether it can be resumed."""
     if scraper is not None and scraper.resumable:
         print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
     elif scraper is not None and not scraper.checkpointing:
         print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
-    elif scraper is not None and scraper.completed_links:
+    elif scraper is not None and scraper.earlier_checkpoint:
+        print("\n⚠ Scraping was paused — its last save failed; an earlier checkpoint can still be resumed.")
+    elif scraper is not None and scraper.finished_links:
         print("\n⚠ Scraping was paused — but its checkpoint could not be saved; see the error above.")
     else:
         print("\n⚠ Scraping was paused — there is nothing to resume yet; start it again.")
@@ -1312,9 +1327,8 @@ def _run_scrape_and_save(
         scraper.site_url = ACTIVE_SITE_URL
         scraper.run(**run_kwargs)
 
-        # scraper.series_data may include "_error" placeholder entries (kept
-        # so checkpoint data stays complete across pauses/resumes) alongside
-        # genuine results, so gate on entries that actually succeeded rather
+        # scraper.series_data may include "_error" placeholder entries
+        # alongside genuine results, so gate on entries that actually succeeded rather
         # than on the raw list -- otherwise a run where every series failed
         # (e.g. all retries failing again) is misreported as a success below,
         # and a failed series counted as proof that it is still on the site.
@@ -1399,8 +1413,7 @@ def _run_scrape_and_save(
             # prompt or during the second read. The index keeps what was
             # saved before, and the finished scrape stays in its checkpoint.
             print("\n⚠ Save interrupted by Ctrl+C -- nothing more is saved.")
-            if scraper is not None and scraper.resumable:
-                print("→ The scrape is kept in its checkpoint; resume it to come back to the save.")
+            _print_resume_hint(scraper, "→ The scrape is kept in its checkpoint; resume it to come back to the save.")
             logger.info("%s: save interrupted by Ctrl+C", description)
             return scraper
         print("\n⚠ Scraping interrupted by Ctrl+C")
@@ -1418,9 +1431,8 @@ def _run_scrape_and_save(
         return scraper
     except (OSError, SiteRequestError) as e:
         print(f"\n✗ Network error occurred: {str(e)}")
-        if scraper is not None and scraper.resumable:
-            print("→ What was scraped so far is kept in the checkpoint; run it again to resume.")
-        logger.error("Network error in %s: %s", description, e)
+        _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
+        logger.error("Network error in %s: %s", description, e, extra=term.FILE_ONLY)
     except Exception as e:
         print(f"\n✗ Unexpected error: {str(e)}")
         logger.error("Unexpected error in %s: %s", description, e)
