@@ -335,6 +335,7 @@ class _RecordingScraper:
         self.failed_links = []
         self.paused = False
         self.checkpointing = True
+        self.resumable = True
         self.site_url = ""
         self.kwargs = None
         self.cleared = 0
@@ -343,6 +344,7 @@ class _RecordingScraper:
     def run(self, **kwargs):
         self.kwargs = kwargs
         self.checkpointing = kwargs.get("checkpoint", True) and not kwargs.get("single_url")
+        self.resumable = self.checkpointing
         if len(type(self).made) == 1:
             self.series_data = [series("Outer")]
 
