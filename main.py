@@ -1456,7 +1456,7 @@ def _run_scrape_and_save(
         logger.exception("File error in %s", description, extra=term.FILE_ONLY)
     except Exception as e:
         print(f"\n✗ Unexpected error: {error_text(e)}")
-        logger.error("Unexpected error in %s: %s", description, error_text(e))
+        logger.exception("Unexpected error in %s", description, extra=term.FILE_ONLY)
     return None
 
 
