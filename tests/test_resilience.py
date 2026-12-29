@@ -19,6 +19,7 @@ import contextlib
 import copy
 import io
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -386,7 +387,9 @@ class TestSessionExpiryRecovers(QuietCase):
             raise RuntimeError("login refused")
 
         scraper._login_client = boom
-        self.assertFalse(asyncio.run(scraper._relogin_shared_client(object())))
+        with self.assertLogs(sc.logger, "ERROR") as logs:
+            self.assertFalse(asyncio.run(scraper._relogin_shared_client(object())))
+        self.assertTrue(all(sc.term.for_console(record) for record in logs.records), "a rejected login is shown")
 
     def test_the_relogin_really_calls_login_and_not_just_something_shaped_like_it(self):
         """Enforce the real _login_client signature, not a permissive stub.
@@ -1823,6 +1826,59 @@ class TestAFailedReloginKeepsTheSharedSession(QuietCase):
         recovered, client = self._relogin(_FakeSite(session=False, fail_after_login=1))
         self.assertTrue(recovered, "a single 502 on the check page failed the re-login")
         self.assertFalse(client.is_closed)
+
+    def test_a_site_that_goes_down_is_not_reported_as_an_expired_session(self):
+        class GoingDown(_FakeSite):
+            """Series pages still come, logged out; everything else, or only the login, is down."""
+
+            only_login_is_down = False
+
+            def handler(self, request):
+                path = request.url.path
+                down = "login" in path or not self.only_login_is_down
+                if down and path.rstrip("/") != self.series_path:
+                    return httpx.Response(503, text=BAD_GATEWAY)
+                return super().handler(request)
+
+        for only_login, logins in ((False, 0), (True, 1)):
+            with self.subTest(only_login=only_login):
+                fake = GoingDown(session=False)
+                fake.only_login_is_down = only_login
+                scraper = SCRAPER_CLS()
+                info = {"title": "Show", "link": fake.series_path, "url": site.SERIES_URL}
+                with self.assertLogs(sc.logger, "DEBUG") as logs:
+                    result = asyncio.run(scraper._scrape_one_series(fake.client(), info))
+                self.assertIn("503", result["_error_reason"])
+                self.assertFalse([r for r in logs.records if r.levelno >= logging.ERROR and sc.term.for_console(r)])
+                self.assertNotIn("session expired", result["_error_reason"])
+                self.assertEqual(scraper._relogin_count, logins, "an unanswered check is no login attempt")
+
+    def test_workers_waiting_for_a_check_that_got_no_answer_are_told(self):
+        """They were told the session was fine and blamed it for what the outage did."""
+        scraper = SCRAPER_CLS()
+        checks = []
+
+        async def no_answer(_client):
+            checks.append(1)
+            await asyncio.sleep(0)
+            raise sc.SiteRequestError("HTTP 503")
+
+        async def valid(_client):
+            await asyncio.sleep(0)
+            return True
+
+        async def three_workers(check):
+            scraper._session_still_valid = check
+            relogins = (scraper._relogin_shared_client(object()) for _ in range(3))
+            return await asyncio.gather(*relogins, return_exceptions=True)
+
+        async def run():
+            return await three_workers(no_answer), await three_workers(valid)
+
+        down, back = asyncio.run(run())
+        self.assertEqual([(type(result), str(result)) for result in down], [(sc.SiteRequestError, "HTTP 503")] * 3)
+        self.assertLess(len(checks), 3, "a worker that waited for a check does not repeat it")
+        self.assertEqual(back, [True] * 3, "the outage is over, for the waiting ones too")
 
     def test_a_login_that_did_not_take_leaves_the_session_open(self):
         recovered, client = self._relogin(_FakeSite(session=False, login_works=False))

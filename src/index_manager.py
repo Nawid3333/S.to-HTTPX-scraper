@@ -235,8 +235,8 @@ def _is_scrape_result(entry):
     already scraped, and wherever the results were keyed by title the stub
     came last and won: a six-episode series was offered as a replacement with
     no episodes, and the save would have added it to the index with none.
-    "_error" placeholders are not results either; they stand in for a series
-    that failed so a checkpoint stays complete.
+    "_error" placeholders are not results either; they mark a series that
+    failed, and a checkpoint leaves them out.
     """
     return isinstance(entry, dict) and not entry.get("_error") and isinstance(entry.get("seasons"), list)
 
@@ -923,7 +923,7 @@ class IndexManager:
                 print(line)
         print(f"  Saving replaces it with this session's {len(self.series_index)} series: whatever only the")
         print(f"  file holds is lost (the replaced file is kept as {name}.bak1 for three more saves).")
-        print("  Answer n to save nothing and leave the file as it is.")
+        print("  Answer n to leave the file as it is; what was to be saved now is then lost.")
         return term.confirm(term.danger("Replace the index file anyway?") + term.dim(" (y/n): "))
 
     def _reconcile_derived_counts(self):
@@ -2670,8 +2670,8 @@ def confirm_and_save_changes(new_data, description, index_manager, *, catalogue_
 
     Returns:
         True when the changes were saved or there were none, False when they
-        were declined, could not be saved, or all wait on a second read that
-        did not confirm them.
+        were declined, the user kept the file on disk, or all wait on a second
+        read that did not confirm them. A write that fails raises.
     """
     new_entries = list(new_data if isinstance(new_data, list) else dict(new_data).values())
     skipped_errors = [s for s in new_entries if isinstance(s, dict) and s.get("_error")]

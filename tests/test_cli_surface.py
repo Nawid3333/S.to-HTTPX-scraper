@@ -35,7 +35,7 @@ def data_dir(tmp_path, monkeypatch):
 def _write_checkpoint(directory, mode: str) -> str:
     path = os.path.join(str(directory), ".scrape_checkpoint.json")
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"completed_links": ["/serie/a"], "mode": mode}, fh)
+        json.dump({"completed_links": ["/serie/a"], "mode": mode, "series_data": [{"link": "/serie/a"}]}, fh)
     return path
 
 
@@ -76,6 +76,23 @@ class TestCheckpointPrompt:
             assert main._check_checkpoint("all") == {"ok": True, "resume": False}
         assert not os.path.exists(path)
 
+    def test_a_checkpoint_that_names_no_run_type_can_be_resumed(self, data_dir):
+        path = _write_checkpoint(data_dir, None)
+        with captured_output() as out, scripted_input("y", default="n"):
+            assert main._check_checkpoint("all") == {"ok": True, "resume": True}
+        assert "type not recorded" in out.getvalue()
+        assert os.path.exists(path)
+
+    @pytest.mark.parametrize(("answer", "ok"), [("n", False), ("y", True)])
+    def test_an_unreadable_checkpoint_is_only_discarded_when_told_to(self, data_dir, answer, ok):
+        path = _write_checkpoint(data_dir, "all")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        with captured_output() as out, scripted_input(answer, default="n"):
+            assert main._check_checkpoint("all") == {"ok": ok, "resume": False}
+        assert "could not be read" in out.getvalue()
+        assert os.path.exists(path) is not ok
+
     def test_an_unremovable_checkpoint_does_not_crash_the_run(self, data_dir, monkeypatch):
         _write_checkpoint(data_dir, "all")
 
@@ -83,8 +100,9 @@ class TestCheckpointPrompt:
             raise OSError("locked")
 
         monkeypatch.setattr(main.os, "remove", refuse)
-        with captured_output(), scripted_input("n", "y", default="n"):
+        with captured_output() as out, scripted_input("n", "y", default="n"):
             assert main._check_checkpoint("all")["ok"] is True
+        assert "could not be deleted" in out.getvalue()
 
 
 class TestCredentialValidation:
@@ -335,6 +353,8 @@ class _RecordingScraper:
         self.failed_links = []
         self.paused = False
         self.checkpointing = True
+        self.resumable = True
+        self.earlier_checkpoint = False
         self.site_url = ""
         self.kwargs = None
         self.cleared = 0
@@ -343,6 +363,7 @@ class _RecordingScraper:
     def run(self, **kwargs):
         self.kwargs = kwargs
         self.checkpointing = kwargs.get("checkpoint", True) and not kwargs.get("single_url")
+        self.resumable = self.checkpointing
         if len(type(self).made) == 1:
             self.series_data = [series("Outer")]
 
