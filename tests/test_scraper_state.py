@@ -406,7 +406,8 @@ class TestAResumeRetriesWhatFailed:
         assert saved["completed_links"] == ["/series/s0"]
         assert saved["series_data"] == [{"link": "/series/s0"}]
 
-    def test_a_checkpoint_of_an_older_version_gives_its_failed_series_back(self, scraper):
+    def test_an_error_entry_in_a_checkpoint_is_no_result(self, scraper):
+        """The shape the BS.to scraper wrote; this one never stored such entries."""
         saved = {
             "completed_links": ["/series/s0", "/series/s1"],
             "mode": "all_series",
@@ -442,6 +443,27 @@ class TestAResumeRetriesWhatFailed:
             json.dump({"completed_links": ["/series/s0"], "mode": "all_series"}, fh)
         assert Scraper.get_checkpoint_mode(str(tmp_path)) == "all_series"
         assert scraper.load_checkpoint() is True
+
+    def test_a_fresh_run_does_not_mix_with_a_checkpoint_that_was_not_offered(self, scraper):
+        """With the disk full, the stale file stayed beside the new run's journal."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0"], "mode": "all_series", "series_data": []}, fh)
+        _fake_pool(scraper)
+        with (
+            mock.patch.object(sc, "CHECKPOINT_EVERY", 1),
+            mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")),
+            pytest.raises(sc.SiteRequestError),
+        ):
+            self._run(scraper, 2)
+        assert _after_a_crash(scraper).completed_links == set()
+
+    def test_a_checkpoint_without_results_survives_being_saved_again(self, scraper):
+        """Resumed, stopped by an outage, saved: its links must still count next time."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0"], "mode": "all_series"}, fh)
+        assert scraper.load_checkpoint() is True
+        scraper.save_checkpoint(include_data=True)
+        assert _after_a_crash(scraper).completed_links == {"/series/s0"}
 
     def test_a_failed_series_is_not_scraped_twice_within_one_run(self, scraper):
         _fake_pool(scraper, fail={"/series/s1"})
