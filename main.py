@@ -52,6 +52,8 @@ from src.index_manager import (  # noqa: E402  # pylint: disable=wrong-import-po
     get_episode_counts,
 )
 from src.scraper import (  # noqa: E402  # pylint: disable=wrong-import-position
+    UNKNOWN_CHECKPOINT_MODE,
+    UNREADABLE_CHECKPOINT,
     ScrapingPausedError,
     SiteRequestError,
     SToScraper,
@@ -319,12 +321,18 @@ def _check_checkpoint(expected_mode=None):
     saved_mode = SToScraper.get_checkpoint_mode(DATA_DIR)
     if saved_mode is None:
         return {"ok": True, "resume": False}
+    if saved_mode == UNREADABLE_CHECKPOINT:
+        print("\n⚠ A checkpoint of an earlier run could not be read. A second try may work.\n")
+        if term.confirm(term.danger("Discard it and start fresh?") + term.dim(" (y/n): ")):
+            SToScraper.discard_checkpoint(DATA_DIR)
+            return {"ok": True, "resume": False}
+        return {"ok": False, "resume": False}
 
     saved_label = _MODE_LABELS.get(saved_mode, saved_mode)
 
     # discard_checkpoint removes the checkpoint's journal along with it, so a
     # later resume cannot pick up results from the run thrown away here.
-    if expected_mode is None or saved_mode == expected_mode:
+    if expected_mode is None or saved_mode in (expected_mode, UNKNOWN_CHECKPOINT_MODE):
         print(f'\n⚠ Checkpoint found from a previous "{saved_label}" run!\n')
         if term.confirm("Resume from checkpoint? (y/n): "):
             return {"ok": True, "resume": True}
