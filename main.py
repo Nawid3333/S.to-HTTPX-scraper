@@ -123,6 +123,7 @@ ACTIVE_SITE_URL = SITE_URL
 
 
 _MODE_LABELS = {
+    UNKNOWN_CHECKPOINT_MODE: "type not recorded",
     "all_series": "Scrape all series (option 1)",
     "new_only": "Scrape NEW series only (option 2)",
     "unwatched": "Scrape unwatched series (option 3)",

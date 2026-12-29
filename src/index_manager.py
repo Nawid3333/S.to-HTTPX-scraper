@@ -2670,8 +2670,8 @@ def confirm_and_save_changes(new_data, description, index_manager, *, catalogue_
 
     Returns:
         True when the changes were saved or there were none, False when they
-        were declined, could not be saved, or all wait on a second read that
-        did not confirm them.
+        were declined, the user kept the file on disk, or all wait on a second
+        read that did not confirm them. A write that fails raises.
     """
     new_entries = list(new_data if isinstance(new_data, list) else dict(new_data).values())
     skipped_errors = [s for s in new_entries if isinstance(s, dict) and s.get("_error")]
