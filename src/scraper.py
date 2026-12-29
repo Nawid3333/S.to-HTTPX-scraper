@@ -1973,7 +1973,7 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
             )
             async with client as session:
                 resp = await session.get(_build_full_url(site_url, LOGIN_PATH))
-            ok = resp.status_code < 500 and _looks_like_login_page(resp.text)
+            ok = not _is_outage_status(resp.status_code) and _looks_like_login_page(resp.text)
             return {
                 "site_url": site_url,
                 "ok": ok,
