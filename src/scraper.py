@@ -1537,6 +1537,10 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
                 # yet; the next snapshot takes both batches again.
                 self._journaled = min(self._journaled, self._journal_committed)
                 return
+            if new_results and start + len(new_results) <= self._journal_committed:
+                # A later snapshot took these results again and is on disk
+                # already; its checkpoint names more links than this one would.
+                return
             if new_results:
                 try:
                     _append_journal(self.checkpoint_journal, new_results)
@@ -1609,8 +1613,11 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
             except FileNotFoundError:
                 pass
             except OSError:
-                # Locked, say: it is still there, and the menu offers it again.
-                self._checkpoint_on_disk = True
+                # Locked, say: it is still there, and so is the journal that may
+                # hold its results. The menu offers it again if they are enough.
+                with contextlib.suppress(Exception):
+                    self._checkpoint_on_disk = bool(_read_checkpoint(self.checkpoint_file)[0])
+                return
             self._discard_journal_locked()
 
     # ── Failed series management ────────────────────────────────────────────
@@ -3032,7 +3039,8 @@ class SToScraper:  # pylint: disable=too-many-instance-attributes
         async with self._client_lock:
             if self._shared_client is None:
                 if self._pool_login_error is not None:
-                    raise RuntimeError(f"Login for the worker pool failed: {self._pool_login_error}")
+                    kind = SiteRequestError if isinstance(self._pool_login_error, SiteRequestError) else RuntimeError
+                    raise kind(f"Login for the worker pool failed: {self._pool_login_error}")
                 try:
                     self._shared_client = await self._login_for_pool()
                 except RuntimeError as exc:
